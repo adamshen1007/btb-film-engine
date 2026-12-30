@@ -852,6 +852,35 @@ def test_qa_delivery_seam_flicker_audio() -> None:
         aud_bad = qa_delivery.audit_audio_master(wav_bad, loop=True)
         assert aud_bad["passed"] is False and aud_bad["click_count"] >= 1 and aud_bad["loop_seam_jump"] > 0.1
 
+        # 2-sample digital pop (+0.95) at 48 kHz on -20 dBFS 1 kHz stereo sine must be caught (guard-banded RMS!)
+        t48 = np.arange(sr, dtype=np.float64) / float(sr)
+        sine20 = 0.10 * np.sin(2.0 * math.pi * 1000.0 * t48)
+        pop2 = np.stack([sine20, sine20], axis=1)
+        pop2[sr // 2 : sr // 2 + 2, :] = 0.95
+        wav_pop2 = os.path.join(tmp, "pop2_48k.wav")
+        with _wave.open(wav_pop2, "wb") as wf:
+            wf.setnchannels(2)
+            wf.setsampwidth(2)
+            wf.setframerate(sr)
+            wf.writeframes(np.round(pop2 * 32767.0).astype("<i2").tobytes())
+        aud_pop2 = qa_delivery.audit_audio_master(wav_pop2, loop=True)
+        assert aud_pop2["click_count"] >= 1, f"Failed to detect 2-sample 48kHz pop: {aud_pop2}"
+
+        # 1-sample impulse (+0.99) at 24 kHz must also be caught cleanly!
+        sr24 = 24000
+        t24 = np.arange(sr24, dtype=np.float64) / float(sr24)
+        s24 = 0.10 * np.sin(2.0 * math.pi * 1000.0 * t24)
+        imp24 = np.stack([s24, s24], axis=1)
+        imp24[sr24 // 2, :] = 0.99
+        wav_imp24 = os.path.join(tmp, "imp1_24k.wav")
+        with _wave.open(wav_imp24, "wb") as wf:
+            wf.setnchannels(2)
+            wf.setsampwidth(2)
+            wf.setframerate(sr24)
+            wf.writeframes(np.round(imp24 * 32767.0).astype("<i2").tobytes())
+        aud_imp24 = qa_delivery.audit_audio_master(wav_imp24, loop=True)
+        assert aud_imp24["click_count"] >= 1, f"Failed to detect 1-sample 24kHz impulse: {aud_imp24}"
+
 
 def test_asset_cache_atomic_and_lru() -> None:
     with tempfile.TemporaryDirectory() as tmp:

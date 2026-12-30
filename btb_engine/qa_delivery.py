@@ -357,20 +357,25 @@ def audit_audio_master(
 
     lufs = _integrated_lufs(data, sr)
 
-    # Isolated sample click/pop spike detection using 2nd-order finite difference vs local RMS
+    # Isolated sample click/pop spike detection using 2nd-order finite difference vs guard-banded local RMS
     mono = np.mean(data, axis=1)
     click_times_ms: List[float] = []
     if len(mono) > 64:
         d2 = np.abs(mono[2:] - 2.0 * mono[1:-1] + mono[:-2])
-        win = max(32, int(round(0.020 * sr)))
+        win = max(64, int(round(0.020 * sr)))
         cs = np.concatenate([[0.0], np.cumsum(d2 * d2, dtype=np.float64)])
         half = win // 2
+        guard = 4  # Exclude +/-4 sample guard band so 1-2 sample digital clicks never self-pollute loc_rms!
         idx = np.arange(len(d2))
         lo = np.maximum(0, idx - half)
         hi = np.minimum(len(d2), idx + half)
-        loc_rms = np.sqrt(np.maximum(0.0, (cs[hi] - cs[lo]) / np.maximum(hi - lo, 1)))
-        # Detect sharp isolated clicks (> 18x local 2nd-diff RMS AND > 0.15 amplitude!)
-        spike_mask = (d2 > np.maximum(18.0 * loc_rms, 0.15))
+        g_lo = np.maximum(lo, idx - guard)
+        g_hi = np.minimum(hi, idx + guard + 1)
+        bg_sum = (cs[g_lo] - cs[lo]) + (cs[hi] - cs[g_hi])
+        bg_cnt = np.maximum((g_lo - lo) + (hi - g_hi), 1)
+        loc_rms = np.sqrt(np.maximum(0.0, bg_sum / bg_cnt))
+        # Detect sharp isolated digital clicks (> 18x guard-banded local 2nd-diff RMS AND > 0.15 amplitude!)
+        spike_mask = d2 > np.maximum(18.0 * loc_rms, 0.15)
         spike_idx = np.nonzero(spike_mask)[0]
         min_gap = max(1, int(round(0.010 * sr)))
         last_i = -min_gap * 2
