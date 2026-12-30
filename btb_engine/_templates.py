@@ -604,7 +604,7 @@ if [[ "$FORCE_BLENDER" -eq 0 && -x "${PREBAKED_VENV}/bin/python" ]]; then
     if command -v fc-list >/dev/null 2>&1 && [[ "$(fc-list :lang=zh 2>/dev/null | wc -l | tr -d ' ')" -gt 0 ]]; then
       CJK_OK=1
     fi
-    if [[ "$CJK_OK" -eq 1 ]] && "${PREBAKED_VENV}/bin/python" -c "import numpy, scipy, PIL, cv2, OpenEXR, skimage" >/dev/null 2>&1; then
+    if [[ "$CJK_OK" -eq 1 ]] && "${PREBAKED_VENV}/bin/python" -c "import numpy, scipy, numba, PIL, cv2, OpenEXR, skimage, btb_engine" >/dev/null 2>&1; then
       if [[ ! -e "$VENV_DIR" ]]; then
         ln -s "$PREBAKED_VENV" "$VENV_DIR"
       fi
@@ -1100,8 +1100,8 @@ RSYNC_SSH="ssh -p ${{PORT}} -o StrictHostKeyChecking=accept-new"
 [[ -n "$SSH_KEY" ]] && RSYNC_SSH="${{RSYNC_SSH}} -i ${{SSH_KEY}}"
 
 if [[ "$DO_SYNC" -eq 1 ]]; then
-  log "Syncing repo -> ${{HOST}}:${{REMOTE_DIR}}"
-  run_cmd ssh "${{SSH_OPTS[@]}}" "$HOST" "mkdir -p ${{REMOTE_DIR}}"
+  log "Ensuring remote dir & rsync, then syncing repo -> ${{HOST}}:${{REMOTE_DIR}}"
+  run_cmd ssh "${{SSH_OPTS[@]}}" "$HOST" "mkdir -p $(printf '%q' "$REMOTE_DIR") && (command -v rsync >/dev/null 2>&1 || (DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends rsync))"
   run_cmd rsync -az --delete \
     --exclude '.git/' --exclude '.venv/' --exclude '__pycache__/' --exclude '*.pyc' \
     --exclude '.runpod_session.json' --exclude 'build/' --exclude 'dist/' \
@@ -1138,7 +1138,9 @@ if [[ "$DO_RUN" -eq 1 ]]; then
     run_cmd ssh "${{SSH_OPTS[@]}}" "$HOST" "$PIPE_CMD"
     DO_PULL=1
   else
-    run_cmd ssh "${{SSH_OPTS[@]}}" "$HOST" "tmux new-session -d -s '${{TMUX_SESSION}}' \"${{PIPE_CMD}}\""
+    TMUX_SH="bash -lc $(printf '%q' "$PIPE_CMD")"
+    REMOTE_TMUX="tmux has-session -t $(printf '%q' "$TMUX_SESSION") 2>/dev/null && tmux kill-session -t $(printf '%q' "$TMUX_SESSION"); tmux new-session -d -s $(printf '%q' "$TMUX_SESSION") $(printf '%q' "$TMUX_SH")"
+    run_cmd ssh "${{SSH_OPTS[@]}}" "$HOST" "$REMOTE_TMUX"
   fi
 fi
 

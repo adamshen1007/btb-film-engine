@@ -567,7 +567,7 @@ def scaffold_project(
     )
     emit(
         "requirements.txt",
-        "numpy>=1.24\nscipy>=1.11\npillow>=10.0\nopencv-python-headless>=4.9\nscikit-image>=0.22\nOpenEXR>=3.2\nPyYAML>=6.0\n",
+        "numpy>=1.24\nscipy>=1.11\nnumba>=0.60\npillow>=10.0\nopencv-python-headless>=4.9\nscikit-image>=0.22\nOpenEXR>=3.2\nPyYAML>=6.0\n",
     )
     emit(
         "README.md",

@@ -65,12 +65,22 @@ RUN chmod +x /usr/local/bin/btb-verify-image && \
     /root/.local/bin/uv pip install --python "${BTB_VENV}/bin/python" \
       "numpy>=1.24" \
       "scipy>=1.11" \
+      "numba>=0.60" \
       "pillow>=10.0" \
       "opencv-python-headless>=4.9" \
       "OpenEXR>=3.2" \
       "scikit-image>=0.22" \
       "PyYAML>=6.0" && \
     /root/.local/bin/uv pip install --python "${BTB_VENV}/bin/python" --no-deps /opt/btb-film-engine && \
+    set -eux; \
+    PTH_COUNT=0; \
+    for sp in /opt/blender/*/python/lib/python*/site-packages; do \
+      if [ -d "${sp}" ]; then \
+        printf '%s\n' "/opt/btb-film-engine" > "${sp}/btb_engine.pth"; \
+        PTH_COUNT=$((PTH_COUNT + 1)); \
+      fi; \
+    done; \
+    test "${PTH_COUNT}" -gt 0; \
     /usr/local/bin/btb-verify-image
 
 WORKDIR /workspace

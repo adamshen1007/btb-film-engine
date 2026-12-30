@@ -71,7 +71,7 @@ echo "[build_and_push] Target image=${IMAGE_REF} platform=${PLATFORM} push=${DO_
 run_cmd "${BUILD_ARGS[@]}"
 
 if [[ "$DO_VERIFY" -eq 1 && "$DO_PUSH" -eq 0 ]]; then
-  run_cmd docker run --rm --platform "$PLATFORM" "$IMAGE_REF" /usr/local/bin/btb-verify-image
+  run_cmd docker run --rm --platform "$PLATFORM" --entrypoint /bin/bash "$IMAGE_REF" -lc "/usr/local/bin/btb-verify-image"
 fi
 
 echo "[build_and_push] Done."

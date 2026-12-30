@@ -19,6 +19,7 @@ dependencies = [
 [project.optional-dependencies]
 media = [
   "scipy>=1.11",
+  "numba>=0.60",
   "pillow>=10.0",
   "opencv-python-headless>=4.9",
   "scikit-image>=0.22",
