@@ -44,6 +44,6 @@ for mod in ("numpy", "scipy", "numba", "PIL", "cv2", "OpenEXR", "skimage", "yaml
 PY
 
 echo "[verify_image] Checking Blender 5.1 embedded Python import of btb_engine..."
-"$BLENDER_BIN" -b --factory-startup --python-expr "import btb_engine, btb_engine.choreo, btb_engine.grasp, btb_engine.cycles_core, btb_engine.materials, btb_engine.particles; print('  blender_py btb_engine:', btb_engine.__version__)" || fail "Blender embedded Python failed to import btb_engine"
+"$BLENDER_BIN" -b --factory-startup --python-expr "import btb_engine, btb_engine.choreo, btb_engine.grasp, btb_engine.cycles_core, btb_engine.materials, btb_engine.particles, btb_engine.realism; print('  blender_py btb_engine:', btb_engine.__version__)" || fail "Blender embedded Python failed to import btb_engine"
 
 echo "[verify_image] PASS: All pre-baked Blender 5.1 + media + CJK + embedded btb_engine checks succeeded!"

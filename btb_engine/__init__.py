@@ -5,7 +5,7 @@ Strictly Blender-5.1-Python import-safe: importing `btb_engine` never pulls
 """
 from __future__ import annotations
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "__version__",
@@ -14,6 +14,7 @@ __all__ = [
     "cycles_core",
     "materials",
     "particles",
+    "realism",
     "audio_bus",
     "scaffold",
 ]

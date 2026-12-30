@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "btb-film-engine"
-version = "0.1.0"
+version = "0.2.0"
 description = "Before The Build reusable procedural 3D POV film engine (Blender 5.1 Cycles + NumPy choreography, biomechanics, shaders, particles, ASMR audio, and scaffolder)"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -32,6 +32,7 @@ dev = [
 
 [project.scripts]
 btb-scaffold = "btb_engine.scaffold:main"
+btb-lookdev-gate = "btb_engine.lookdev_gate:main"
 
 [tool.setuptools.packages.find]
 where = ["."]

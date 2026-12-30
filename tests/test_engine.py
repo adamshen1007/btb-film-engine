@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from btb_engine import audio_bus, choreo, cycles_core, grasp, materials, particles, scaffold
+from btb_engine import audio_bus, choreo, cycles_core, grasp, lookdev_gate, materials, particles, realism, scaffold
 
 ENGINE_DIR = os.path.dirname(os.path.abspath(choreo.__file__))
 BLENDER_MODULES = (
@@ -20,8 +20,9 @@ BLENDER_MODULES = (
     "cycles_core.py",
     "materials.py",
     "particles.py",
+    "realism.py",
 )
-FORBIDDEN_BLENDER_IMPORTS = {"PIL", "scipy", "cv2", "skimage", "numba", "OpenEXR", "PyOpenColorIO", "bpy"}
+FORBIDDEN_BLENDER_IMPORTS = {"PIL", "scipy", "cv2", "skimage", "numba", "OpenEXR", "PyOpenColorIO", "bpy", "mathutils"}
 
 
 def test_blender_python_import_isolation() -> None:
@@ -235,6 +236,163 @@ def test_audio_bus_48khz_and_sync() -> None:
         assert sync["max_abs_offset_ms"] <= 3.5, f"Expected <= 3.5ms onset sync, got {sync['max_abs_offset_ms']}ms"
 
 
+def test_realism_shadow_body_presets() -> None:
+    expected = {"squirrel", "otter", "fox", "red_panda", "panda"}
+    assert expected.issubset(set(realism.SPECIES_SHADOW_PRESETS.keys()))
+
+    for sp in sorted(expected):
+        V, F, fur_pts, fur_radii = realism.build_shadow_body_mesh(species=sp, seed=4)
+        assert V.ndim == 2 and V.shape[1] == 3 and len(V) > 500
+        assert F.ndim == 2 and F.shape[1] == 3 and int(F.max()) < len(V)
+        assert fur_pts.ndim == 3 and fur_pts.shape[2] == 3
+        n_curves, k_pts, _ = fur_pts.shape
+        assert 6000 <= n_curves <= 12000, f"{sp}: expected 6k-12k shadow curves, got {n_curves}"
+        assert fur_radii.shape == (n_curves, k_pts)
+        # Radii taper cleanly root -> tip
+        assert float(np.mean(fur_radii[:, 0])) > float(np.mean(fur_radii[:, -1]))
+        # Curves grow outward (non-zero finite chord lengths)
+        chord = np.linalg.norm(fur_pts[:, -1, :] - fur_pts[:, 0, :], axis=1)
+        assert np.all(np.isfinite(fur_pts)) and float(np.min(chord)) > 0.0005
+
+
+def test_realism_micro_ecology_and_lighting() -> None:
+    # 1. Organic root flare collar grounded below base_z and flaring wider at ground
+    V, F, uv, c = realism.root_flare_collar((2.0, -0.5), base_z=0.15, radius=0.18, flare_mult=1.55, height=0.22, n_seg=20, n_ring=8)
+    assert V.shape == (160, 3) and F.shape[1] == 3 and uv.shape == (160, 2) and c.shape == (160,)
+    assert float(V[:, 2].min()) < 0.15, "Root flare skirt must tuck slightly into terrain (zero floating gap)"
+    assert float(V[:, 2].max()) > 0.34
+    base_r = np.hypot(V[:20, 0] - 2.0, V[:20, 1] - (-0.5))
+    top_r = np.hypot(V[-20:, 0] - 2.0, V[-20:, 1] - (-0.5))
+    assert float(base_r.mean()) > float(top_r.mean()) * 1.30
+
+    # 2. Sun-shaft gap carver (Opus 5.6 in_wedge math)
+    sun_az = 0.61
+    pts_xy = np.array(
+        [
+            [5.0 * math.cos(sun_az), 5.0 * math.sin(sun_az)],       # inside shaft
+            [26.0 * math.cos(sun_az), 26.0 * math.sin(sun_az)],     # beyond rmax=24
+            [-5.0 * math.cos(sun_az), -5.0 * math.sin(sun_az)],     # opposite side
+            [5.0 * math.cos(sun_az + 0.5), 5.0 * math.sin(sun_az + 0.5)],  # outside half_angle
+        ],
+        dtype=np.float64,
+    )
+    mask = realism.carve_sun_gap(pts_xy, origin=(0.0, 0.0), sun_az=sun_az, half_angle=0.22, rmax=24.0)
+    assert mask.tolist() == [True, False, False, False], f"Unexpected sun-gap mask: {mask}"
+
+    # 3. Ground-hugging curled litter transforms
+    def gfn(x: np.ndarray, y: np.ndarray) -> np.ndarray:
+        return 0.08 * np.sin(0.5 * x) + 0.05 * y
+
+    lit = realism.sample_curled_litter_transforms(250, ((-2.0, 4.0), (-2.0, 2.0)), gfn, seed=7)
+    gz = gfn(lit["pos"][:, 0], lit["pos"][:, 1])
+    dz = lit["pos"][:, 2] - gz
+    assert float(dz.min()) >= 0.0015 and float(dz.max()) <= 0.012, f"Floating/sunk litter dz=[{dz.min()}, {dz.max()}]"
+    assert len(np.unique(lit["variant_idx"])) >= 20
+
+    # 4. 5-layer Micro-Ecology L1 gate (PASS + missing-layer FAIL + sparse-density FAIL)
+    good_manifest = {
+        "layers": {k: {"enabled": True, "count": 100} for k in realism.REQUIRED_ECOLOGY_LAYERS},
+        "near_density_per_m2": 38.0,
+    }
+    res_ok = realism.verify_ecology_layers(good_manifest, min_near_density_per_m2=25.0)
+    assert res_ok["ok"] is True
+
+    bad_missing = {
+        "layers": {k: 50 for k in realism.REQUIRED_ECOLOGY_LAYERS[:-1]},
+        "near_density_per_m2": 40.0,
+    }
+    res_miss = realism.verify_ecology_layers(bad_missing)
+    assert res_miss["ok"] is False and "surface_imperfections" in res_miss["missing_layers"]
+
+    bad_sparse = {
+        "layers": {k: 50 for k in realism.REQUIRED_ECOLOGY_LAYERS},
+        "near_density_per_m2": 12.0,
+    }
+    res_sparse = realism.verify_ecology_layers(bad_sparse, min_near_density_per_m2=25.0)
+    assert res_sparse["ok"] is False
+
+    # 5. Macro shallow DOF profile + zero AO in realism.py
+    fw_s, fh_s, foc_s, _ = realism.macro_dof_profile(0.14)
+    assert 2.2 <= fh_s <= 3.5 and foc_s < 0.25
+    fw_m, fh_m, foc_m, _ = realism.macro_dof_profile(0.30)
+    assert 2.2 <= fh_m <= 3.5
+    fw_l, fh_l, foc_l, _ = realism.macro_dof_profile(0.78)
+    assert 2.8 <= fh_l <= 4.2 and fw_l >= fh_l
+    real_src = open(os.path.abspath(realism.__file__), "r", encoding="utf-8").read()
+    assert "ShaderNodeAmbientOcclusion" not in real_src
+
+
+def test_realism_clumped_fur() -> None:
+    g = np.random.default_rng(12)
+    n = 1500
+    roots = np.stack([g.uniform(-0.1, 0.1, n), g.uniform(-0.1, 0.1, n), np.zeros(n)], axis=1)
+    normals = np.tile(np.array([0.0, 0.0, 1.0]), (n, 1))
+    tangents = np.tile(np.array([1.0, 0.0, 0.0]), (n, 1))
+    pts, radii, layer_id, hue = realism.generate_clumped_fur_curves(
+        roots, normals, tangents, length=0.025, base_radius=0.00018, clump_count=32, undercoat_ratio=0.70, curl_amp=0.22, seed=42
+    )
+    assert pts.shape == (n, 5, 3) and radii.shape == (n, 5)
+    assert layer_id.shape == (n,) and hue.shape == (n,)
+    uc_frac = float((layer_id == 0).mean())
+    assert abs(uc_frac - 0.70) < 0.01
+    # Guard hairs are longer and thicker at base than undercoat, and taper sharply toward tips
+    uc_len = np.linalg.norm(pts[layer_id == 0, -1] - pts[layer_id == 0, 0], axis=1).mean()
+    gd_len = np.linalg.norm(pts[layer_id == 1, -1] - pts[layer_id == 1, 0], axis=1).mean()
+    assert gd_len > uc_len * 1.15
+    assert float(radii[layer_id == 1, 0].mean()) > float(radii[layer_id == 0, 0].mean())
+    assert float(radii[:, -1].max()) < float(radii[:, 0].min())
+
+
+def test_lookdev_gate_audit_and_compare() -> None:
+    from PIL import Image
+
+    with tempfile.TemporaryDirectory() as tmp:
+        # 1. Synthetic crisp high-contrast subject (lower-mid) + creamy bokeh background (upper)
+        h, w = 480, 360
+        g = np.random.default_rng(99)
+        img_good = np.zeros((h, w, 3), dtype=np.uint8)
+        # Smooth dark-to-warm bokeh background top
+        grad = np.linspace(18, 95, h)[:, None, None]
+        img_good[:, :, 0] = np.clip(grad[:, :, 0] * 1.1, 0, 255).astype(np.uint8)
+        img_good[:, :, 1] = np.clip(grad[:, :, 0] * 0.95, 0, 255).astype(np.uint8)
+        img_good[:, :, 2] = np.clip(grad[:, :, 0] * 0.70, 0, 255).astype(np.uint8)
+        # Rich crisp micro-textured sunlit subject + deep shadows in lower-mid focus band
+        y0, y1 = int(0.45 * h), int(0.86 * h)
+        x0, x1 = int(0.12 * w), int(0.88 * w)
+        yy, xx = np.mgrid[y0:y1, x0:x1]
+        tex = (
+            125
+            + 55 * np.sin(xx * 0.65) * np.cos(yy * 0.55)
+            + g.normal(0, 36, (y1 - y0, x1 - x0))
+        )
+        img_good[y0:y1, x0:x1, 0] = np.clip(tex * 1.15, 10, 238).astype(np.uint8)
+        img_good[y0:y1, x0:x1, 1] = np.clip(tex * 0.92, 8, 228).astype(np.uint8)
+        img_good[y0:y1, x0:x1, 2] = np.clip(tex * 0.65, 6, 200).astype(np.uint8)
+
+        # 2. Synthetic flat over-bounced "studio tent" low-contrast image
+        img_flat = np.full((h, w, 3), 145, dtype=np.uint8)
+        img_flat += g.integers(-3, 4, size=(h, w, 3), dtype=np.int16).clip(-140, 100).astype(np.uint8)
+
+        p_good = os.path.join(tmp, "good.png")
+        p_flat = os.path.join(tmp, "flat.png")
+        p_board = os.path.join(tmp, "board.png")
+        Image.fromarray(img_good).save(p_good)
+        Image.fromarray(img_flat).save(p_flat)
+
+        m_good = lookdev_gate.audit_photorealism_frame(p_good, mode="macro_forest")
+        m_flat = lookdev_gate.audit_photorealism_frame(p_flat, mode="macro_forest")
+        assert m_good["realism_score"] >= 80.0, m_good
+        assert m_good["bokeh_separation_ratio"] > 2.0, m_good
+        assert m_good["clip_250_pct"] < 5.0 and m_good["black_hole_pct"] < 2e-5
+        assert m_flat["realism_score"] < 40.0, m_flat
+        assert any("Flat over-bounced" in d for d in m_flat["diagnostics"]), m_flat["diagnostics"]
+
+        b_res = lookdev_gate.make_ref_vs_render_board([p_good], [p_flat], p_board, title="Unit Test Board")
+        assert os.path.isfile(p_board)
+        b_im = Image.open(p_board)
+        assert b_im.size == (b_res["width"], b_res["height"]) and b_im.width > 1000
+
+
 if __name__ == "__main__":
     test_blender_python_import_isolation()
     test_choreo_primitives_and_guards()
@@ -242,4 +400,8 @@ if __name__ == "__main__":
     test_cycles_guardrails_and_material_ast()
     test_particles_slowmo_dt_real_and_fast_prints()
     test_audio_bus_48khz_and_sync()
-    print("ALL btb-film-engine unit tests PASSED!")
+    test_realism_shadow_body_presets()
+    test_realism_micro_ecology_and_lighting()
+    test_realism_clumped_fur()
+    test_lookdev_gate_audit_and_compare()
+    print("ALL btb-film-engine v0.2 unit tests PASSED!")

@@ -25,17 +25,20 @@ from btb_engine._templates import (
     render_sync_and_run_sh,
     render_tools_compliance_lint_py,
     render_tools_contact_sheet_py,
+    render_tools_lookdev_gate_py,
     render_tools_m3_audit_py,
     render_tools_playblast_py,
     render_xhs_publish_kit,
 )
+from btb_engine.realism import REQUIRED_ECOLOGY_LAYERS, SPECIES_SHADOW_PRESETS, macro_dof_profile
 
 ANIMAL_DEFAULTS: Dict[str, Dict[str, Any]] = {
-    "otter": {"cn": "水獭", "paw_preset": "otter", "prop_cn": "樱花小溪贝壳", "eye_h": 0.42, "sway_hz": 2.1},
-    "fox": {"cn": "小狐狸", "paw_preset": "fox", "prop_cn": "红枫松果", "eye_h": 0.56, "sway_hz": 2.0},
-    "cat": {"cn": "小猫", "paw_preset": "cat", "prop_cn": "小鱼干", "eye_h": 0.36, "sway_hz": 2.2},
-    "panda": {"cn": "大熊猫", "paw_preset": "bear", "prop_cn": "霜雪嫩冬笋", "eye_h": 0.78, "sway_hz": 1.9},
-    "squirrel": {"cn": "小松鼠", "paw_preset": "cat", "prop_cn": "橡果", "eye_h": 0.24, "sway_hz": 2.4},
+    "otter": {"cn": "水獭", "paw_preset": "otter", "shadow_preset": "otter", "prop_cn": "樱花小溪贝壳", "eye_h": 0.30, "sway_hz": 2.1},
+    "fox": {"cn": "小狐狸", "paw_preset": "fox", "shadow_preset": "fox", "prop_cn": "红枫松果", "eye_h": 0.48, "sway_hz": 2.0},
+    "red_panda": {"cn": "小熊猫", "paw_preset": "bear", "shadow_preset": "red_panda", "prop_cn": "露珠嫩竹叶", "eye_h": 0.32, "sway_hz": 2.0},
+    "cat": {"cn": "小猫", "paw_preset": "cat", "shadow_preset": "fox", "prop_cn": "小鱼干", "eye_h": 0.28, "sway_hz": 2.2},
+    "panda": {"cn": "大熊猫", "paw_preset": "bear", "shadow_preset": "panda", "prop_cn": "霜雪嫩冬笋", "eye_h": 0.78, "sway_hz": 1.9},
+    "squirrel": {"cn": "小松鼠", "paw_preset": "cat", "shadow_preset": "squirrel", "prop_cn": "橡果", "eye_h": 0.14, "sway_hz": 2.4},
 }
 
 SEASON_DEFAULTS: Dict[str, Dict[str, Any]] = {
@@ -100,9 +103,31 @@ def _write(path: str, content: str, executable: bool = False) -> None:
 
 
 def _render_scene_spec(slug: str, topic: str, animal: str, season: str, a_cfg: Dict[str, Any], s_cfg: Dict[str, Any]) -> str:
-    return f'''"""Declarative Scene Specification for {slug} ({topic}).
+    shadow_sp = str(a_cfg.get("shadow_preset", "otter"))
+    if shadow_sp not in SPECIES_SHADOW_PRESETS:
+        shadow_sp = "otter"
+    f_walk, f_hero, foc_hero, dof_notes = macro_dof_profile(float(a_cfg["eye_h"]))
+    macro_dof_dict = {
+        "fstop_walk": f_walk,
+        "fstop_hero": f_hero,
+        "focus_hero_m": foc_hero,
+        "notes": dof_notes,
+    }
+    ecology_dict = {
+        "layers": {
+            "ground_base": {"enabled": True, "count": 1, "note": f"{s_cfg['substrate']} sculpted micro-relief terrain"},
+            "moss_or_gravel": {"enabled": True, "count": 180, "note": "root collars, mossy cushions & wet stream pebbles"},
+            "curled_litter": {"enabled": True, "count": 650, "note": "24+ curled ground-hugging leaf/petal/twig variants"},
+            "vertical_understory": {"enabled": True, "count": 140, "note": "ferns, sedges, reeds & low mossy stalks"},
+            "surface_imperfections": {"enabled": True, "count": 220, "note": "dew droplets, bark lichens, roots & twigs"},
+        },
+        "near_density_per_m2": 42.0,
+    }
+    assert set(ecology_dict["layers"].keys()) == set(REQUIRED_ECOLOGY_LAYERS)
+    return f'''"""Declarative Scene Specification for {slug} ({topic}) — BTB Hyper-Realism v0.2.
 
-Single ~60-line creative source of truth driving choreography, audio, lookdev, and cloud export.
+Single declarative source of truth driving choreography, audio, 5-layer micro-ecology,
+mandatory ShadowBody self-shadowing, shallow macro DOF, Reference-First lookdev, and cloud export.
 """
 from __future__ import annotations
 
@@ -144,6 +169,23 @@ FOOTSTEP_MATERIAL = {s_cfg["footstep"]!r}
 PARTICLE_PRESET = {s_cfg["particle"]!r}
 PAW_PRESET = {a_cfg["paw_preset"]!r}
 SUBSTRATE_PRESET = {s_cfg["substrate"]!r}
+
+# Hyper-Realism v0.2 Lookdev & Micro-Ecology Contract
+species_shadow = {shadow_sp!r}
+reference_photos = [
+    # Populate with 3-5 real macro photography references before Gate A/B:
+    # "refs/ref_01_lighting.jpg",
+    # "refs/ref_02_fur_macro.jpg",
+]
+ecology_layers = {ecology_dict!r}
+macro_dof = {macro_dof_dict!r}
+target_lookdev_rounds = 8
+
+SPECIES_SHADOW = species_shadow
+REFERENCE_PHOTOS = reference_photos
+ECOLOGY_LAYERS = ecology_layers
+MACRO_DOF = macro_dof
+TARGET_LOOKDEV_ROUNDS = target_lookdev_rounds
 
 # Gate A Lookdev Lighting Presets (A / B / C)
 ACTIVE_PRESET = "B_golden"
@@ -531,7 +573,7 @@ def scaffold_project(
     s_key = season.strip().lower()
     a_cfg = ANIMAL_DEFAULTS.get(
         a_key,
-        {"cn": topic or animal, "paw_preset": "bear", "prop_cn": "自然果实", "eye_h": 0.50, "sway_hz": 2.0},
+        {"cn": topic or animal, "paw_preset": "bear", "shadow_preset": "otter", "prop_cn": "自然果实", "eye_h": 0.45, "sway_hz": 2.0},
     )
     s_cfg = SEASON_DEFAULTS.get(s_key, SEASON_DEFAULTS["spring"])
 
@@ -551,6 +593,7 @@ def scaffold_project(
     emit("tools/local_playblast.py", render_tools_playblast_py(slug), executable=True)
     emit("tools/make_contact_sheet.py", render_tools_contact_sheet_py(), executable=True)
     emit("tools/m3_audit.py", render_tools_m3_audit_py(), executable=True)
+    emit("tools/lookdev_gate.py", render_tools_lookdev_gate_py(), executable=True)
     emit("tools/compliance_lint.py", render_tools_compliance_lint_py(), executable=True)
 
     emit("cloud/runpod_pod.py", render_runpod_pod_py(default_pod_name=f"{slug}-4090"), executable=True)

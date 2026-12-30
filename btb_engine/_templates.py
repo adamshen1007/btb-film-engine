@@ -1806,3 +1806,28 @@ def main() -> int:
 if __name__ == "__main__":
     raise SystemExit(main())
 '''
+
+
+def render_tools_lookdev_gate_py() -> str:
+    return r'''#!/usr/bin/env python3
+"""Thin CLI wrapper around `btb_engine.lookdev_gate` for Reference-First Photorealism Auditing.
+
+Usage:
+  python3 tools/lookdev_gate.py audit <img.png> [--mode macro_forest|wet_stream|snow_sunlit] [--json]
+  python3 tools/lookdev_gate.py compare --refs r1.png --renders c1.png --out board.png
+"""
+from __future__ import annotations
+
+import os
+import sys
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+REPO_ROOT = os.path.dirname(SCRIPT_DIR)
+if REPO_ROOT not in sys.path:
+    sys.path.insert(0, REPO_ROOT)
+
+from btb_engine.lookdev_gate import main  # noqa: E402
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+'''

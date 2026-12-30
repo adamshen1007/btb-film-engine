@@ -4,7 +4,7 @@ Reusable core engine and pre-baked Blender 5.1 Cycles Docker toolchain for **Bef
 
 ## Core Modules (`btb_engine`)
 
-All Blender-loaded modules (`choreo`, `grasp`, `cycles_core`, `materials`, `particles`) are strictly **Blender-5.1-Python import-safe** (zero top-level `PIL`, `scipy`, `cv2`, `skimage`, `numba`, or `OpenEXR` imports) and enforce:
+All Blender-loaded modules (`choreo`, `grasp`, `cycles_core`, `materials`, `particles`, `realism`) are strictly **Blender-5.1-Python import-safe** (zero top-level `PIL`, `scipy`, `cv2`, `skimage`, `numba`, or `OpenEXR` imports) and enforce:
 - **Zero `ShaderNodeAmbientOcclusion`** across every material (eliminating 8× ray explosion).
 - **`emission_sampling = 'NONE'`** on every emissive material (eliminating 1B-emitter MIS sync hangs).
 - **Real shutter-time slow-mo particle velocity** (`dt_real = 0.25 / fps`, preventing 5× slow-mo motion-blur smear).
@@ -16,6 +16,8 @@ All Blender-loaded modules (`choreo`, `grasp`, `cycles_core`, `materials`, `part
 | `btb_engine.cycles_core` | Blender 5.1 Cycles guardrails: `NT`, `material`, `mesh`, `obj`, `upd_mesh`, `device` (OPTIX/CUDA/Metal/CPU), `apply_camera_profile`, `equisolid_k`, `project_equisolid`, `enforce_no_emission_sampling`, `audit_materials` |
 | `btb_engine.materials` | Reusable Cycles shaders (zero AO, zero Emission MIS): `snow_bsdf`, `snow_mat`, `snow_crystal_mat`, `moss_rock_mat`, `water_stream_mat`, `wet_bark_mat`, `clay_mat`, `wireframe_mat` |
 | `btb_engine.particles` | `AirborneCascade` (snow/petals/leaves/rain with hardcoded `dt_real = 0.25 / fps`) & `DynamicPrints` (`< 0.5ms/f` bounding-box terrain prints with `±38%` crumbly rim breakup) |
+| `btb_engine.realism` | Hyper-Realism v0.2 primitives: `ShadowBody` (mandatory self-shadowing animal silhouette), `MicroEcology` (5-layer gate, `root_flare_collar`, Opus `carve_sun_gap`, ground-hugging litter), `CinematicLighting` (`macro_dof_profile`, backlit Nishita/Multiple-Scattering sky), `ClumpedFur` (2-layer undercoat + clumped guard hairs) |
+| `btb_engine.lookdev_gate` | Photometric realism audit CLI (`audit`, `compare`) — DR, shadow dark-anchor, highlight/black-hole safety, focus-vs-background bokeh separation, and side-by-side `REAL REF` vs `CYCLES RENDER` boards |
 | `btb_engine.audio_bus` | 48kHz stereo procedural ASMR foley synthesizer (`AudioBus`, `verify_audio_sync`) |
 | `btb_engine.scaffold` | One-command new film scaffolder (`python3 -m btb_engine.scaffold`) |
 
