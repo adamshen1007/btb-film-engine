@@ -40,7 +40,8 @@ from typing import Any, Dict, List, Optional, Tuple
 GRAPHQL_URL = "https://api.runpod.io/graphql"
 DEFAULT_KEY_PATH = "~/.runpod_key"
 DEFAULT_GPU = "NVIDIA GeForce RTX 4090"
-DEFAULT_IMAGE = "runpod/pytorch:1.0.2-cu1281-torch280-ubuntu2404"
+STOCK_RUNPOD_IMAGE = "runpod/pytorch:1.0.2-cu1281-torch280-ubuntu2404"
+DEFAULT_IMAGE = "ghcr.io/adamshen1007/btb-blender-cycles:5.1"
 DEFAULT_TEMPLATE_ID = "runpod-torch-v280"
 DEFAULT_SSH_PUB_KEY = "~/.ssh/id_ed25519.pub"
 DEFAULT_POD_NAME = {default_pod_name!r}
@@ -319,11 +320,11 @@ def cmd_create(args: argparse.Namespace, api_key: Optional[str]) -> int:
         "volumeMountPath": "/workspace",
     }}
 
-    # CRITICAL: Attach stock templateId ONLY when booting stock DEFAULT_IMAGE (unless explicitly passed).
+    # CRITICAL: Attach stock templateId ONLY when booting STOCK_RUNPOD_IMAGE (unless explicitly passed).
     # Custom pre-baked GHCR images omit templateId so RunPod never overrides imageName!
     effective_template_id = args.template_id
     if effective_template_id is None:
-        effective_template_id = DEFAULT_TEMPLATE_ID if args.image == DEFAULT_IMAGE else ""
+        effective_template_id = DEFAULT_TEMPLATE_ID if args.image == STOCK_RUNPOD_IMAGE else ""
     if effective_template_id:
         deploy_input["templateId"] = effective_template_id
 
@@ -339,7 +340,7 @@ def cmd_create(args: argparse.Namespace, api_key: Optional[str]) -> int:
             "estimated_cost_per_hr": round(est_price, 4) if est_price is not None else None,
             "max_price": round(float(args.max_price), 4),
             "cloud_note": cloud_note,
-            "custom_image": args.image != DEFAULT_IMAGE,
+            "custom_image": args.image != STOCK_RUNPOD_IMAGE,
             "template_id_included": "templateId" in deploy_input,
             "ssh_pub_key_loaded": bool(pub_key),
             "input": deploy_input,
@@ -895,7 +896,7 @@ POD_GPU="NVIDIA GeForce RTX 4090"
 POD_CLOUD="SECURE"
 POD_DISK="50"
 POD_NAME="${{SLUG}}-4090"
-POD_IMAGE="${{BTB_RUNPOD_IMAGE:-runpod/pytorch:1.0.2-cu1281-torch280-ubuntu2404}}"
+POD_IMAGE="${{BTB_RUNPOD_IMAGE:-ghcr.io/adamshen1007/btb-blender-cycles:5.1}}"
 POD_MAX_PRICE="1.10"
 POD_TIMEOUT="300"
 
