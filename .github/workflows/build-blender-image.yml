@@ -24,7 +24,8 @@ jobs:
 
       - name: Free disk space for Blender + PyTorch image layers
         run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/local/graalvm || true
+          docker system prune -af || true
           df -h
 
       - name: Set up Docker Buildx
@@ -52,28 +53,16 @@ jobs:
           echo "primary=${BASE}:${PRIMARY_TAG}" >> "$GITHUB_OUTPUT"
           echo "tags=${TAGS}" >> "$GITHUB_OUTPUT"
 
-      - name: Build and verify image locally on ubuntu-latest x86_64
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: docker/Dockerfile
-          platforms: linux/amd64
-          load: true
-          tags: ${{ steps.meta.outputs.primary }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-
-      - name: Run docker/verify_image.sh inside built container
-        run: |
-          docker run --rm --entrypoint /bin/bash "${{ steps.meta.outputs.primary }}" -lc "/usr/local/bin/btb-verify-image"
-
-      - name: Push verified image to GHCR
+      - name: Build, verify (Dockerfile runs btb-verify-image), and push to GHCR
         uses: docker/build-push-action@v6
         with:
           context: .
           file: docker/Dockerfile
           platforms: linux/amd64
           push: true
+          provenance: false
+          sbom: false
           tags: ${{ steps.meta.outputs.tags }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.description=Pre-baked Blender 5.1.0 Cycles + Python Media Stack for RunPod RTX 4090
