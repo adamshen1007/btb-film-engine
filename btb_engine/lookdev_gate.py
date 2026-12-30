@@ -248,8 +248,9 @@ def make_ref_vs_render_board(
         th_r = max(2, int(round(tw * im_r.height / max(im_r.width, 1))))
         th_c = max(2, int(round(tw * im_c.height / max(im_c.width, 1))))
         row_h = max(th_r, th_c)
-        im_r_rs = im_r.resize((tw, row_h), Image.Resampling.LANCZOS)
-        im_c_rs = im_c.resize((tw, row_h), Image.Resampling.LANCZOS)
+        # Preserve true native aspect ratio for BOTH ref & render (zero vertical/horizontal stretch!)
+        im_r_rs = im_r.resize((tw, th_r), Image.Resampling.LANCZOS)
+        im_c_rs = im_c.resize((tw, th_c), Image.Resampling.LANCZOS)
         m_r = audit_photorealism_frame(rp, mode=mode)
         m_c = audit_photorealism_frame(cp, mode=mode)
         pairs.append((im_r_rs, m_r, im_c_rs, m_c, row_h))
@@ -268,8 +269,13 @@ def make_ref_vs_render_board(
     for idx, (im_r, m_r, im_c, m_c, row_h) in enumerate(pairs):
         x_l = pad
         x_r = 2 * pad + tw
-        board.paste(im_r, (x_l, y_cur))
-        board.paste(im_c, (x_r, y_cur))
+        # Dark-slate letterbox slots so mismatched aspect ratios (e.g. 16:9 ref vs 3:4/9:16 render) never distort!
+        draw.rectangle([x_l, y_cur, x_l + tw - 1, y_cur + row_h - 1], fill=(12, 15, 20))
+        draw.rectangle([x_r, y_cur, x_r + tw - 1, y_cur + row_h - 1], fill=(12, 15, 20))
+        off_r = (row_h - im_r.height) // 2
+        off_c = (row_h - im_c.height) // 2
+        board.paste(im_r, (x_l, y_cur + off_r))
+        board.paste(im_c, (x_r, y_cur + off_c))
 
         # Corner labels
         draw.rectangle([x_l + 8, y_cur + 8, x_l + 150, y_cur + 34], fill=(22, 68, 42))

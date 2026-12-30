@@ -4,6 +4,8 @@ from __future__ import annotations
 import ast
 import math
 import os
+import subprocess
+import sys
 import tempfile
 import time
 from types import SimpleNamespace
@@ -38,6 +40,26 @@ def test_blender_python_import_isolation() -> None:
             elif isinstance(node, ast.ImportFrom) and node.module:
                 root = node.module.split(".")[0]
                 assert root not in FORBIDDEN_BLENDER_IMPORTS, f"{fname} has forbidden top-level from-import {root!r}"
+
+    # Live fresh-subprocess PEP 562 lazy export + blocked-imports verification
+    probe = r"""
+import sys
+BLOCKED = {"PIL", "scipy", "cv2", "skimage", "numba", "OpenEXR", "PyOpenColorIO", "bpy", "mathutils"}
+class Blocker:
+    def find_spec(self, fullname, path, target=None):
+        if fullname.split(".")[0] in BLOCKED:
+            raise ImportError(f"Blocked {fullname}")
+        return None
+sys.meta_path.insert(0, Blocker())
+import btb_engine
+assert btb_engine.__version__ == "0.2.0"
+r = btb_engine.realism
+assert "otter" in r.SPECIES_SHADOW_PRESETS
+ns = {}
+exec("from btb_engine import *", ns)
+assert "realism" in ns and "choreo" in ns and "lookdev_gate" not in ns
+"""
+    subprocess.run([sys.executable, "-c", probe], check=True)
 
 
 def test_choreo_primitives_and_guards() -> None:
@@ -391,6 +413,20 @@ def test_lookdev_gate_audit_and_compare() -> None:
         assert os.path.isfile(p_board)
         b_im = Image.open(p_board)
         assert b_im.size == (b_res["width"], b_res["height"]) and b_im.width > 1000
+
+        # 3. Mixed-aspect pair (16:9 landscape ref vs 3:4 portrait render) must letterbox without stretching!
+        p_land = os.path.join(tmp, "ref_16x9.png")
+        p_mix_board = os.path.join(tmp, "board_mixed.png")
+        img_land = np.full((180, 320, 3), (200, 120, 60), dtype=np.uint8)
+        Image.fromarray(img_land).save(p_land)
+        m_res = lookdev_gate.make_ref_vs_render_board([p_land], [p_good], p_mix_board, title="Mixed Aspect", tile_w=360)
+        mix_arr = np.asarray(Image.open(p_mix_board), dtype=np.uint8)
+        # Portrait 3:4 tile height = 480; 16:9 ref scaled to width 360 has height 202 -> centered with ~139px dark letterbox top/bottom!
+        # Left tile starts at x=20, y=84 (hdr_h=64 + pad=20); corner badge covers y=92..118, so y=130..160 at x=200 MUST be letterbox (12,15,20)!
+        assert tuple(mix_arr[140, 200].tolist()) == (12, 15, 20), f"Expected dark letterbox, got {mix_arr[140, 200]}"
+        # Center of left tile (y=84 + 240 = 324) MUST be the orange 16:9 ref (200, 120, 60)!
+        assert tuple(mix_arr[324, 200].tolist()) == (200, 120, 60), f"Expected centered ref pixels, got {mix_arr[324, 200]}"
+        assert m_res["width"] == 3 * 20 + 2 * 360
 
 
 if __name__ == "__main__":
