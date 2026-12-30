@@ -18,7 +18,8 @@ Available shaders:
 """
 from __future__ import annotations
 
-from typing import Any, Optional, Tuple
+from typing import Any, Dict, Optional, Sequence, Tuple
+import warnings
 
 from btb_engine.cycles_core import NT, disable_emission_mis, material
 
@@ -300,3 +301,105 @@ def wireframe_mat(name: str = "btb_wireframe", near_size_m: float = 0.000180, fa
     t.n("ShaderNodeOutputMaterial", {0: t.n("ShaderNodeMixShader", {0: wf, 1: surf, 2: glow})})
     disable_emission_mis(m)
     return m
+
+
+# ------------------------------------------------------------------ Bloodshot Wetness & Albedo Guardrails
+def apply_wetness_film(
+    nt: Any,
+    bsdf: Any,
+    wetness: Any = 0.75,
+    darken_factor: float = 0.60,
+    wet_roughness: float = 0.05,
+    coat_ior: float = 1.333,
+    ripple_scale: float = 28.0,
+    ripple_strength: float = 0.04,
+    upward_normal_mask: bool = True,
+) -> Dict[str, Any]:
+    """Apply a zero-extra-mesh standing-water film directly onto any Cycles Principled BSDF (ZERO AO).
+
+    Darkens underlying diffuse albedo (`1 - darken_factor * film`), smooths micro-roughness toward
+    `wet_roughness`, optionally masks upward-facing surfaces (`Normal.Z > 0.85`), and drives water
+    Clearcoat (`Coat Weight`, `Coat IOR = 1.333`, `Coat Roughness`, plus procedural ripple `Coat Normal`).
+    """
+    t = nt if isinstance(nt, NT) else NT(nt, clear=False)
+
+    if upward_normal_mask:
+        nz = t.n("ShaderNodeSeparateXYZ", {0: t.n("ShaderNodeNewGeometry").outputs["Normal"]}).outputs[2]
+        up_mask = t.rng(nz, 0.85, 0.96, 0.0, 1.0, True)
+        film = t.m("MULTIPLY", wetness, up_mask, clamp=True)
+    else:
+        film = t.m("MULTIPLY", wetness, 1.0, clamp=True)
+
+    # 1. Darken Base Color (porosity wet-absorption: 1 - 0.60 * film) while preserving existing link/color
+    bc_sock = bsdf.inputs["Base Color"]
+    if getattr(bc_sock, "is_linked", False) and getattr(bc_sock, "links", None):
+        orig_bc = bc_sock.links[0].from_socket
+        t.nt.links.remove(bc_sock.links[0])
+    else:
+        dv = bc_sock.default_value
+        orig_bc = tuple(float(c) for c in dv) if hasattr(dv, "__iter__") else dv
+    val_mult = t.m("SUBTRACT", 1.0, t.m("MULTIPLY", float(darken_factor), film, clamp=True), clamp=True)
+    darkened_bc = t.hsv(orig_bc, 0.5, 1.04, val_mult)
+    t.put(bc_sock, darkened_bc)
+
+    # 2. Smooth Roughness cleanly toward wet_roughness
+    r_sock = bsdf.inputs["Roughness"]
+    if getattr(r_sock, "is_linked", False) and getattr(r_sock, "links", None):
+        orig_r = r_sock.links[0].from_socket
+        t.nt.links.remove(r_sock.links[0])
+    else:
+        orig_r = float(r_sock.default_value)
+    inv_film = t.m("SUBTRACT", 1.0, film, clamp=True)
+    blended_r = t.m("ADD", t.m("MULTIPLY", orig_r, inv_film), t.m("MULTIPLY", float(wet_roughness), film))
+    t.put(r_sock, blended_r)
+
+    # 3. Drive water film Clearcoat (IOR 1.333) + procedural ripple Coat Normal
+    if "Coat Weight" in bsdf.inputs:
+        t.put(bsdf.inputs["Coat Weight"], film)
+    if "Coat IOR" in bsdf.inputs:
+        t.put(bsdf.inputs["Coat IOR"], float(coat_ior))
+    if "Coat Roughness" in bsdf.inputs:
+        t.put(bsdf.inputs["Coat Roughness"], max(0.005, float(wet_roughness) * 0.6))
+
+    coat_norm = None
+    if "Coat Normal" in bsdf.inputs and float(ripple_strength) > 0.0:
+        ob = t.n("ShaderNodeTexCoord").outputs["Object"]
+        rip = t.noise(ob, float(ripple_scale), 3.0, 0.55)
+        coat_norm = t.bump(rip, 0.0025, t.m("MULTIPLY", film, float(ripple_strength)))
+        t.put(bsdf.inputs["Coat Normal"], coat_norm)
+
+    return {
+        "film_mask": film,
+        "base_color": darkened_bc,
+        "roughness": blended_r,
+        "coat_normal": coat_norm,
+    }
+
+
+def dust_mist_albedo_guard(
+    albedo_rgb: Sequence[float],
+    min_albedo: float = 0.985,
+    clamp: bool = True,
+) -> Tuple[float, ...]:
+    """Guard pale dust, mist, frost, and snow scatter albedos against sub-0.985 gray-soot extinction.
+
+    Emits a `UserWarning` whenever any RGB channel falls below `min_albedo`, and (when `clamp=True`)
+    clamps RGB channels cleanly up to `>= min_albedo` while preserving an optional alpha channel.
+    """
+    vals = [float(c) for c in albedo_rgb]
+    if len(vals) not in (3, 4):
+        raise ValueError(f"albedo_rgb must have 3 (RGB) or 4 (RGBA) channels, got {len(vals)}")
+    floor = float(min_albedo)
+    rgb = vals[:3]
+    if any(c < floor for c in rgb):
+        warnings.warn(
+            f"dust_mist_albedo_guard: scatter albedo {tuple(round(c, 4) for c in rgb)} has channel(s) < {floor:.3f}, "
+            "which renders like dark gray soot under multi-bounce Cycles volume/SSS scattering!",
+            UserWarning,
+            stacklevel=2,
+        )
+        if clamp:
+            rgb = [max(c, floor) for c in rgb]
+    if len(vals) == 4:
+        return (rgb[0], rgb[1], rgb[2], vals[3])
+    return (rgb[0], rgb[1], rgb[2])

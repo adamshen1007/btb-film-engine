@@ -28,6 +28,7 @@ from btb_engine._templates import (
     render_tools_lookdev_gate_py,
     render_tools_m3_audit_py,
     render_tools_playblast_py,
+    render_tools_qa_delivery_py,
     render_xhs_publish_kit,
 )
 from btb_engine.realism import REQUIRED_ECOLOGY_LAYERS, SPECIES_SHADOW_PRESETS, macro_dof_profile
@@ -594,6 +595,7 @@ def scaffold_project(
     emit("tools/make_contact_sheet.py", render_tools_contact_sheet_py(), executable=True)
     emit("tools/m3_audit.py", render_tools_m3_audit_py(), executable=True)
     emit("tools/lookdev_gate.py", render_tools_lookdev_gate_py(), executable=True)
+    emit("tools/qa_delivery.py", render_tools_qa_delivery_py(), executable=True)
     emit("tools/compliance_lint.py", render_tools_compliance_lint_py(), executable=True)
 
     emit("cloud/runpod_pod.py", render_runpod_pod_py(default_pod_name=f"{slug}-4090"), executable=True)

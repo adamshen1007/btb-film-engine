@@ -308,6 +308,254 @@ def make_ref_vs_render_board(
     return {"out_png": out_png, "width": cw, "height": ch, "pairs": row_summaries}
 
 
+# ------------------------------------------------------------------ Render-vs-Render Quantitative Diff
+def _gaussian_blur_2d(img: np.ndarray, radius: int = 5, sigma: float = 1.5) -> np.ndarray:
+    x = np.arange(-radius, radius + 1, dtype=np.float64)
+    k = np.exp(-0.5 * (x / float(sigma)) ** 2)
+    k /= np.sum(k)
+    h, w = img.shape
+    p_x = np.pad(img, ((0, 0), (radius, radius)), mode="edge")
+    out_x = np.zeros_like(img, dtype=np.float64)
+    for i, kw in enumerate(k):
+        out_x += kw * p_x[:, i : i + w]
+    p_y = np.pad(out_x, ((radius, radius), (0, 0)), mode="edge")
+    out_y = np.zeros_like(img, dtype=np.float64)
+    for i, kw in enumerate(k):
+        out_y += kw * p_y[i : i + h, :]
+    return out_y
+
+
+def _ssim_gaussian(luma_a: np.ndarray, luma_b: np.ndarray) -> float:
+    mu_a = _gaussian_blur_2d(luma_a)
+    mu_b = _gaussian_blur_2d(luma_b)
+    mu_a2 = mu_a * mu_a
+    mu_b2 = mu_b * mu_b
+    mu_ab = mu_a * mu_b
+    sig_a2 = np.maximum(0.0, _gaussian_blur_2d(luma_a * luma_a) - mu_a2)
+    sig_b2 = np.maximum(0.0, _gaussian_blur_2d(luma_b * luma_b) - mu_b2)
+    sig_ab = _gaussian_blur_2d(luma_a * luma_b) - mu_ab
+    c1 = 0.01 * 0.01
+    c2 = 0.03 * 0.03
+    num = (2.0 * mu_ab + c1) * (2.0 * sig_ab + c2)
+    den = (mu_a2 + mu_b2 + c1) * (sig_a2 + sig_b2 + c2)
+    return float(np.mean(num / np.maximum(den, 1e-12)))
+
+
+def _srgb_to_lab(rgb: np.ndarray) -> np.ndarray:
+    """Pure-NumPy approximate sRGB [0,1] -> CIE L*a*b* (D65) conversion."""
+    lin = np.where(rgb <= 0.04045, rgb / 12.92, ((rgb + 0.055) / 1.055) ** 2.4)
+    r, g, b = lin[..., 0], lin[..., 1], lin[..., 2]
+    X = (0.4124564 * r + 0.3575761 * g + 0.1804375 * b) / 0.95047
+    Y = (0.2126729 * r + 0.7151522 * g + 0.0721750 * b) / 1.00000
+    Z = (0.0193339 * r + 0.1191920 * g + 0.9503041 * b) / 1.08883
+
+    eps = 216.0 / 24389.0
+    kap = 24389.0 / 27.0
+
+    def _f(t: np.ndarray) -> np.ndarray:
+        return np.where(t > eps, np.cbrt(np.maximum(t, 0.0)), (kap * t + 16.0) / 116.0)
+
+    fx, fy, fz = _f(X), _f(Y), _f(Z)
+    L = 116.0 * fy - 16.0
+    a = 500.0 * (fx - fy)
+    b_ch = 200.0 * (fy - fz)
+    return np.stack([L, a, b_ch], axis=-1)
+
+
+def _heat_colormap(norm_01: np.ndarray) -> np.ndarray:
+    """Pure-NumPy inferno-inspired heatmap RGB uint8 for amplified visual diff maps."""
+    t = np.clip(norm_01, 0.0, 1.0)
+    r = np.clip(1.65 * t - 0.10, 0.0, 1.0)
+    g = np.clip(2.20 * (t - 0.32), 0.0, 1.0)
+    b = np.clip(np.where(t < 0.45, 0.12 + 1.55 * t, 0.82 - 1.55 * (t - 0.45)) + 0.85 * np.maximum(0.0, t - 0.78), 0.0, 1.0)
+    return np.round(np.stack([r, g, b], axis=-1) * 255.0).astype(np.uint8)
+
+
+def _select_top_worst_tiles(
+    abs_diff: np.ndarray,
+    delta_e: np.ndarray,
+    n_crops: int = 4,
+) -> List[Dict[str, Any]]:
+    """Select up to `n_crops` non-overlapping worst-error tiles ranked by mean Delta-E76."""
+    h, w = delta_e.shape
+    tile = max(32, min(128, min(h, w) // 5))
+    stride = max(16, tile // 2)
+    cands: List[Tuple[float, int, int, int, int, float, float]] = []
+    for y0 in range(0, max(1, h - tile + 1), stride):
+        y1 = min(h, y0 + tile)
+        for x0 in range(0, max(1, w - tile + 1), stride):
+            x1 = min(w, x0 + tile)
+            de_mean = float(np.mean(delta_e[y0:y1, x0:x1]))
+            sub_abs = abs_diff[y0:y1, x0:x1]
+            mae_t = float(np.mean(sub_abs))
+            max_t = float(np.max(sub_abs))
+            cands.append((de_mean, x0, y0, x1 - x0, y1 - y0, mae_t, max_t))
+    cands.sort(key=lambda item: (-item[0], -item[5]))
+
+    selected: List[Dict[str, Any]] = []
+    for de_m, x0, y0, tw, th, mae_t, max_t in cands:
+        if len(selected) >= max(0, int(n_crops)):
+            break
+        # Reject overlapping tiles
+        overlap = False
+        for s in selected:
+            sx, sy, sw, sh = s["bbox"]
+            if not (x0 + tw <= sx or sx + sw <= x0 or y0 + th <= sy or sy + sh <= y0):
+                overlap = True
+                break
+        if overlap:
+            continue
+        selected.append(
+            {
+                "rank": len(selected) + 1,
+                "bbox": [int(x0), int(y0), int(tw), int(th)],
+                "delta_e_mean": round(de_m, 3),
+                "mae": round(mae_t, 5),
+                "max_diff": round(max_t, 5),
+            }
+        )
+    return selected
+
+
+def compare_renders(
+    before_png: str,
+    after_png: str,
+    out_dir: Optional[str] = None,
+    n_crops: int = 4,
+) -> Dict[str, Any]:
+    """Pure-NumPy quantitative render diff: Gaussian SSIM, Lab Delta-E76, HP ratio, worst tiles & diff_board.png."""
+    im_a = Image.open(before_png).convert("RGB")
+    im_b = Image.open(after_png).convert("RGB")
+    resized = False
+    if im_b.size != im_a.size:
+        im_b = im_b.resize(im_a.size, Image.Resampling.LANCZOS)
+        resized = True
+
+    arr_a = np.asarray(im_a, dtype=np.float64) / 255.0
+    arr_b = np.asarray(im_b, dtype=np.float64) / 255.0
+    h, w, _ = arr_a.shape
+
+    luma_a = 0.2126 * arr_a[..., 0] + 0.7152 * arr_a[..., 1] + 0.0722 * arr_a[..., 2]
+    luma_b = 0.2126 * arr_b[..., 0] + 0.7152 * arr_b[..., 1] + 0.0722 * arr_b[..., 2]
+
+    ssim_val = _ssim_gaussian(luma_a, luma_b)
+    lab_a = _srgb_to_lab(arr_a)
+    lab_b = _srgb_to_lab(arr_b)
+    delta_e = np.linalg.norm(lab_b - lab_a, axis=-1)
+
+    de_mean = float(np.mean(delta_e))
+    de_p95 = float(np.percentile(delta_e, 95.0))
+    de_max = float(np.max(delta_e))
+
+    hp_a = float(np.mean(_detail_energy_map(luma_a)))
+    hp_b = float(np.mean(_detail_energy_map(luma_b)))
+    hp_ratio = hp_b / max(hp_a, 1e-6)
+
+    abs_diff = np.abs(arr_b - arr_a)
+    mae = float(np.mean(abs_diff))
+    rmse = float(np.sqrt(np.mean((arr_b - arr_a) ** 2)))
+    max_pix_diff = np.max(abs_diff, axis=-1)
+    changed_mask = max_pix_diff > (2.0 / 255.0)
+    changed_pct = float(np.mean(changed_mask) * 100.0)
+
+    if np.any(changed_mask):
+        ys, xs = np.nonzero(changed_mask)
+        diff_bbox: Optional[List[int]] = [int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1]
+    else:
+        diff_bbox = None
+
+    worst_tiles = _select_top_worst_tiles(abs_diff, delta_e, n_crops=n_crops)
+    board_path: Optional[str] = None
+
+    if out_dir is not None:
+        os.makedirs(out_dir, exist_ok=True)
+        board_path = os.path.join(out_dir, "diff_board.png")
+        heat_rgb = _heat_colormap(np.clip(max_pix_diff * 8.0, 0.0, 1.0))
+        im_heat = Image.fromarray(heat_rgb, mode="RGB")
+
+        # Draw tile boxes onto heatmap copy
+        heat_draw = ImageDraw.Draw(im_heat)
+        for t_info in worst_tiles:
+            bx, by, bw, bh = t_info["bbox"]
+            heat_draw.rectangle([bx, by, bx + bw - 1, by + bh - 1], outline=(80, 255, 220), width=2)
+            heat_draw.text((bx + 4, by + 4), f"#{t_info['rank']}", fill=(255, 255, 255))
+
+        panel_w = 420
+        panel_h = max(2, int(round(panel_w * h / max(w, 1))))
+        pad = 16
+        hdr_h = 58
+        crop_row_h = 196 if worst_tiles else 0
+
+        cw = 3 * panel_w + 4 * pad
+        ch = hdr_h + pad + panel_h + (pad + crop_row_h if crop_row_h else 0) + pad
+        board = Image.new("RGB", (cw, ch), (15, 19, 25))
+        draw = ImageDraw.Draw(board)
+        draw.rectangle([0, 0, cw, hdr_h], fill=(24, 30, 40))
+        draw.text(
+            (pad, 12),
+            f"RENDER DIFF  |  SSIM={ssim_val:.4f}  |  dE76 mean={de_mean:.2f} p95={de_p95:.2f} max={de_max:.1f}  |  HP_ratio={hp_ratio:.3f}",
+            fill=(235, 242, 250),
+        )
+        draw.text(
+            (pad, 34),
+            f"MAE={mae:.5f}  |  RMSE={rmse:.5f}  |  changed(>2/255)={changed_pct:.2f}%  |  bbox={diff_bbox}",
+            fill=(170, 200, 225),
+        )
+
+        panels = [
+            ("BEFORE", im_a.resize((panel_w, panel_h), Image.Resampling.LANCZOS), (25, 65, 45)),
+            ("AFTER", im_b.resize((panel_w, panel_h), Image.Resampling.LANCZOS), (22, 54, 86)),
+            ("AMPLIFIED DIFF 8x", im_heat.resize((panel_w, panel_h), Image.Resampling.LANCZOS), (95, 36, 36)),
+        ]
+        y_top = hdr_h + pad
+        for idx, (lbl, pim, bg_c) in enumerate(panels):
+            px = pad + idx * (panel_w + pad)
+            board.paste(pim, (px, y_top))
+            draw.rectangle([px + 6, y_top + 6, px + 165, y_top + 30], fill=bg_c)
+            draw.text((px + 14, y_top + 11), lbl, fill=(240, 248, 255))
+
+        if worst_tiles:
+            y_crop = y_top + panel_h + pad
+            n_show = len(worst_tiles)
+            slot_w = (cw - (n_show + 1) * pad) // max(n_show, 1)
+            sub_w = max(16, (slot_w - 8) // 2)
+            sub_h = max(16, crop_row_h - 32)
+            for idx, t_info in enumerate(worst_tiles):
+                bx, by, bw, bh = t_info["bbox"]
+                sx = pad + idx * (slot_w + pad)
+                draw.rectangle([sx, y_crop, sx + slot_w, y_crop + crop_row_h], fill=(22, 27, 35))
+                draw.text(
+                    (sx + 8, y_crop + 6),
+                    f"#{t_info['rank']} dE={t_info['delta_e_mean']:.1f} (Before | After)",
+                    fill=(140, 240, 220),
+                )
+                ca = im_a.crop((bx, by, bx + bw, by + bh)).resize((sub_w, sub_h), Image.Resampling.NEAREST)
+                cb = im_b.crop((bx, by, bx + bw, by + bh)).resize((sub_w, sub_h), Image.Resampling.NEAREST)
+                board.paste(ca, (sx + 2, y_crop + 26))
+                board.paste(cb, (sx + sub_w + 6, y_crop + 26))
+
+        board.save(board_path)
+
+    return {
+        "before": before_png,
+        "after": after_png,
+        "width": int(w),
+        "height": int(h),
+        "resized_to_match": resized,
+        "ssim": round(ssim_val, 6),
+        "delta_e76_mean": round(de_mean, 4),
+        "delta_e76_p95": round(de_p95, 4),
+        "delta_e76_max": round(de_max, 4),
+        "hp_ratio": round(hp_ratio, 4),
+        "mae": round(mae, 6),
+        "rmse": round(rmse, 6),
+        "changed_pct": round(changed_pct, 3),
+        "diff_bbox": diff_bbox,
+        "worst_tiles": worst_tiles,
+        "diff_board_png": board_path,
+    }
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="BTB Photometric Realism Audit & Reference-First Comparison Gate")
     sub = ap.add_subparsers(dest="command", required=True)
@@ -324,6 +572,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_cmp.add_argument("--title", default="Reference vs Cycles Lookdev")
     p_cmp.add_argument("--mode", choices=tuple(MODE_TARGETS.keys()), default="macro_forest")
     p_cmp.add_argument("--json", action="store_true", help="Output structured JSON summary")
+
+    p_diff = sub.add_parser("diff", help="Quantitative before-vs-after render diff (SSIM, Lab dE76, HP ratio, diff_board.png)")
+    p_diff.add_argument("before", help="Before (reference) PNG path")
+    p_diff.add_argument("after", help="After (candidate) PNG path")
+    p_diff.add_argument("--out-dir", default=None, help="Directory to write diff_board.png")
+    p_diff.add_argument("--crops", type=int, default=4, help="Number of top non-overlapping worst tiles (default: 4)")
+    p_diff.add_argument("--json", action="store_true", help="Output structured JSON")
     return ap
 
 
@@ -359,6 +614,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(json.dumps(res, indent=2, ensure_ascii=False))
         else:
             print(f"[lookdev_gate] Wrote comparison board {res['out_png']} ({res['width']}x{res['height']})")
+        return 0
+
+    if args.command == "diff":
+        res = compare_renders(
+            before_png=args.before,
+            after_png=args.after,
+            out_dir=args.out_dir,
+            n_crops=args.crops,
+        )
+        if args.json:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+        else:
+            print(
+                f"[lookdev_gate diff] SSIM={res['ssim']:.4f} | dE76(mean/p95/max)="
+                f"{res['delta_e76_mean']:.2f}/{res['delta_e76_p95']:.2f}/{res['delta_e76_max']:.1f} | "
+                f"hp_ratio={res['hp_ratio']:.3f} | mae={res['mae']:.5f} | rmse={res['rmse']:.5f} | "
+                f"changed={res['changed_pct']:.2f}% | board={res['diff_board_png']}"
+            )
         return 0
 
     ap.error(f"Unknown command: {args.command}")

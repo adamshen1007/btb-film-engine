@@ -675,11 +675,55 @@ def setup_backlit_sky_and_sun(
     return sun_obj, world
 
 
+def configure_subpixel_fur_denoising(
+    sc: Any,
+    samples: Optional[int] = None,
+    prefilter: str = "ACCURATE",
+    trace_detail_scale: float = 1.0,
+) -> Dict[str, Any]:
+    """Configure Blender 5.1 Cycles OIDN (`ALBEDO_NORMAL` + `ACCURATE` prefilter) to preserve <1px fur tips.
+
+    Prevents plastic OIDN fur-tip smearing on macro close-ups and optionally scales render resolution
+    percentage by `trace_detail_scale` for supersampled sub-pixel strand clarity.
+    """
+    pf = str(prefilter).strip().upper()
+    if pf not in ("ACCURATE", "FAST", "NONE"):
+        raise ValueError(f"prefilter must be 'ACCURATE', 'FAST', or 'NONE', got {prefilter!r}")
+    scale = float(trace_detail_scale)
+    if scale <= 0.0:
+        raise ValueError(f"trace_detail_scale must be > 0, got {trace_detail_scale}")
+
+    c = sc.cycles
+    c.use_denoising = True
+    c.denoiser = "OPENIMAGEDENOISE"
+    c.denoising_input_passes = "RGB_ALBEDO_NORMAL"
+    if hasattr(c, "denoising_prefilter"):
+        c.denoising_prefilter = pf
+    if samples is not None:
+        c.samples = int(samples)
+
+    r = sc.render
+    base_pct = int(getattr(r, "resolution_percentage", 100) or 100)
+    new_pct = max(10, int(round(base_pct * scale))) if abs(scale - 1.0) > 1e-6 else base_pct
+    if hasattr(r, "resolution_percentage"):
+        r.resolution_percentage = new_pct
+
+    return {
+        "denoiser": "OPENIMAGEDENOISE",
+        "denoising_input_passes": "RGB_ALBEDO_NORMAL",
+        "denoising_prefilter": pf,
+        "samples": int(getattr(c, "samples", 0)),
+        "trace_detail_scale": round(scale, 4),
+        "resolution_percentage": new_pct,
+    }
+
+
 class CinematicLighting:
-    """Namespace wrapper for shallow macro DOF profiles & Blender 5.1 backlit Nishita/Multiple-Scattering sky."""
+    """Namespace wrapper for shallow macro DOF profiles, backlit Nishita sky, & sub-pixel fur OIDN."""
 
     macro_dof_profile = staticmethod(macro_dof_profile)
     setup_backlit_sky_and_sun = staticmethod(setup_backlit_sky_and_sun)
+    configure_subpixel_fur_denoising = staticmethod(configure_subpixel_fur_denoising)
 
 
 # ------------------------------------------------------------------ 4. ClumpedFur
@@ -847,6 +891,7 @@ __all__ = [
     "MicroEcology",
     "macro_dof_profile",
     "setup_backlit_sky_and_sun",
+    "configure_subpixel_fur_denoising",
     "CinematicLighting",
     "generate_clumped_fur_curves",
     "ClumpedFur",

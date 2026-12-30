@@ -206,10 +206,16 @@ class NT:
         return node
 
     def put(self, sock: Any, val: Any) -> None:
-        bpy = _bpy()
-        if isinstance(val, bpy.types.Node):
-            val = val.outputs[0]
-        if isinstance(val, bpy.types.NodeSocket):
+        try:
+            bpy = _bpy()
+            if isinstance(val, bpy.types.Node):
+                val = val.outputs[0]
+            is_sock = isinstance(val, bpy.types.NodeSocket)
+        except ImportError:
+            if hasattr(val, "outputs") and hasattr(val, "inputs"):
+                val = val.outputs[0]
+            is_sock = hasattr(val, "is_linked") or bool(getattr(val, "_is_socket", False))
+        if is_sock:
             self.nt.links.new(val, sock)
         else:
             sock.default_value = val

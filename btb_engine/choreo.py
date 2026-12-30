@@ -591,3 +591,167 @@ def assert_loop_continuity(
         "fwd_err_deg": round(fwd_err_deg, 4),
         "lid_err": round(lid_err, 5),
     }
+
+
+# ------------------------------------------------------------------ Bloodshot Timing & Non-Smoothstep Motion Primitives
+class BeatGrid:
+    """Exact drift-free beat & subdivision clock computed via rational integer nanosecond arithmetic."""
+
+    def __init__(self, bpm: float, fps: float = 30.0) -> None:
+        if float(bpm) <= 0.0:
+            raise ValueError(f"bpm must be > 0, got {bpm}")
+        if float(fps) <= 0.0:
+            raise ValueError(f"fps must be > 0, got {fps}")
+        self.bpm = float(bpm)
+        self.fps = float(fps)
+
+    def beat_ns(self, k: Union[int, float]) -> int:
+        """Exact beat timestamp in integer nanoseconds (zero cumulative drift)."""
+        return int(round(float(k) * 60_000_000_000.0 / self.bpm))
+
+    def beat_s(self, k: Union[int, float]) -> float:
+        """Exact beat timestamp in seconds."""
+        return float(k) * 60.0 / self.bpm
+
+    def beat_frame(self, k: Union[int, float]) -> int:
+        """Nearest integer video frame for beat `k`."""
+        return int(round(self.beat_s(k) * self.fps))
+
+    def sub_s(self, beat: Union[int, float], div: int = 4) -> float:
+        """Exact subdivided beat timestamp `(beat / div) * (60 / bpm)` in seconds."""
+        if int(div) <= 0:
+            raise ValueError(f"div must be > 0, got {div}")
+        return (float(beat) / float(div)) * 60.0 / self.bpm
+
+
+def spring_critically_damped(
+    t: ArrayLike,
+    duration: float,
+    x0: ArrayLike = 0.0,
+    x1: ArrayLike = 1.0,
+    v0: ArrayLike = 0.0,
+) -> ArrayLike:
+    """Analytical critically damped spring (`zero overshoot` when `v0=0`, natural frequency `w = 6 / duration`)."""
+    w = 6.0 / max(float(duration), 1e-6)
+    is_scalar_t = np.ndim(t) == 0
+    dt = np.maximum(np.asarray(t, dtype=np.float64), 0.0)
+    x0_a = np.asarray(x0, dtype=np.float64)
+    x1_a = np.asarray(x1, dtype=np.float64)
+    v0_a = np.asarray(v0, dtype=np.float64)
+    dx0 = x0_a - x1_a
+    c2 = v0_a + w * dx0
+    if not is_scalar_t and dx0.ndim > 0:
+        dt_b = dt[..., None]
+        val = x1_a + (dx0 + c2 * dt_b) * np.exp(-w * dt_b)
+    else:
+        val = x1_a + (dx0 + c2 * dt) * np.exp(-w * dt)
+    if is_scalar_t and x0_a.ndim == 0 and x1_a.ndim == 0 and v0_a.ndim == 0:
+        return float(val)
+    return val
+
+
+def spring_settle_frames(
+    dist_px: float,
+    duration_s: float,
+    tol_px: float = 0.5,
+    fps: float = 30.0,
+) -> int:
+    """Exact integer frame count for `spring_critically_damped` to settle within `tol_px` of target."""
+    d = abs(float(dist_px))
+    tol = max(float(tol_px), 1e-6)
+    if d <= tol:
+        return 0
+    w = 6.0 / max(float(duration_s), 1e-6)
+    ratio = tol / d
+    # Solve (1 + u) * exp(-u) <= ratio for u = w * t via monotone Newton/bisection
+    lo, hi = 0.0, max(12.0, -2.0 * math.log(max(ratio, 1e-12)) + 4.0)
+    for _ in range(60):
+        mid = 0.5 * (lo + hi)
+        if (1.0 + mid) * math.exp(-mid) > ratio:
+            lo = mid
+        else:
+            hi = mid
+    t_settle = hi / w
+    return int(math.ceil(t_settle * float(fps)))
+
+
+def ease_expo_out(u: ArrayLike) -> ArrayLike:
+    """Exponential fast-attack ease-out (zero lazy smoothstep S-curve; exact 0->1 endpoints)."""
+    is_scalar = np.ndim(u) == 0
+    x = np.clip(np.asarray(u, dtype=np.float64), 0.0, 1.0)
+    norm = 1.0 - (2.0 ** -10.0)
+    val = (1.0 - (2.0 ** (-10.0 * x))) / norm
+    return float(val) if is_scalar else val
+
+
+def ease_snap(u: ArrayLike) -> ArrayLike:
+    """Snappy quartic fast-attack deceleration (`1 - (1 - u)^4`, crisp mechanical/organic stop)."""
+    is_scalar = np.ndim(u) == 0
+    x = np.clip(np.asarray(u, dtype=np.float64), 0.0, 1.0)
+    val = 1.0 - (1.0 - x) ** 4
+    return float(val) if is_scalar else val
+
+
+def anticipate_and_snap(u: ArrayLike, pullback: float = 0.14) -> ArrayLike:
+    """Classic animation anticipation pullback (`0 -> -pullback`) followed by fast-attack snap to `1.0`."""
+    is_scalar = np.ndim(u) == 0
+    x = np.clip(np.asarray(u, dtype=np.float64), 0.0, 1.0)
+    pb = abs(float(pullback))
+    split = 0.22
+    # Phase 1 [0..split]: smooth quadratic wind-up to -pb
+    u1 = np.clip(x / split, 0.0, 1.0)
+    y1 = -pb * np.sin(0.5 * math.pi * u1)
+    # Phase 2 [split..1]: exponential-out snap from -pb -> +1.0
+    u2 = np.clip((x - split) / (1.0 - split), 0.0, 1.0)
+    y2 = -pb + (1.0 + pb) * ease_expo_out(u2)
+    val = np.where(x <= split, y1, y2)
+    return float(val) if is_scalar else val
+
+
+class ArcLengthPath:
+    """Constant-speed arc-length parameterized smooth path through arbitrary 2D/3D waypoints."""
+
+    def __init__(self, waypoints: Sequence[Sequence[float]], samples_per_seg: int = 32) -> None:
+        pts = np.asarray(waypoints, dtype=np.float64)
+        if pts.ndim != 2 or pts.shape[0] < 2:
+            raise ValueError(f"ArcLengthPath requires (K>=2, D) waypoints, got {pts.shape}")
+        self.waypoints = pts
+        self.dim = int(pts.shape[1])
+
+        # Parameterize raw chord knots via pure-NumPy PCHIP spline for smooth overshoot-free path
+        seg_lens = np.linalg.norm(np.diff(pts, axis=0), axis=1)
+        seg_lens = np.maximum(seg_lens, 1e-6)
+        t_knots = np.concatenate([[0.0], np.cumsum(seg_lens)])
+        n_dense = max(16, (len(pts) - 1) * max(8, int(samples_per_seg))) + 1
+        t_dense = np.linspace(0.0, t_knots[-1], n_dense, dtype=np.float64)
+        self._dense_pts = pchip_interp(t_knots, pts, t_dense)
+        ds = np.linalg.norm(np.diff(self._dense_pts, axis=0), axis=1)
+        self._s_grid = np.concatenate([[0.0], np.cumsum(ds)])
+        self.length = float(self._s_grid[-1])
+
+    def eval_s(self, s: ArrayLike) -> np.ndarray:
+        """Evaluate path position at arc distance `s in [0, self.length]` (constant speed!)."""
+        is_scalar = np.ndim(s) == 0
+        sq = np.clip(np.asarray(s, dtype=np.float64), 0.0, self.length)
+        flat = sq.ravel()
+        cols = [np.interp(flat, self._s_grid, self._dense_pts[:, d]) for d in range(self.dim)]
+        out = np.stack(cols, axis=1)
+        if is_scalar:
+            return out[0]
+        return out.reshape(sq.shape + (self.dim,))
+
+    def eval_u(self, u: ArrayLike) -> np.ndarray:
+        """Evaluate path position at normalized arc fraction `u in [0, 1]`."""
+        return self.eval_s(np.clip(np.asarray(u, dtype=np.float64), 0.0, 1.0) * self.length)
+
+    def tangent_u(self, u: ArrayLike) -> np.ndarray:
+        """Unit tangent vector at normalized arc fraction `u in [0, 1]`."""
+        is_scalar = np.ndim(u) == 0
+        ua = np.clip(np.asarray(u, dtype=np.float64), 0.0, 1.0)
+        eps = 1.0e-4
+        u_lo = np.maximum(0.0, ua - eps)
+        u_hi = np.minimum(1.0, ua + eps)
+        p_lo = self.eval_u(u_lo)
+        p_hi = self.eval_u(u_hi)
+        tan = unit(p_hi - p_lo)
+        return tan if not is_scalar else tan.reshape(self.dim)

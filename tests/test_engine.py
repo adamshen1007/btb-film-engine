@@ -2,17 +2,34 @@
 from __future__ import annotations
 
 import ast
+import io
+import json
 import math
 import os
 import subprocess
 import sys
 import tempfile
 import time
+import warnings
 from types import SimpleNamespace
 
 import numpy as np
 
-from btb_engine import audio_bus, choreo, cycles_core, grasp, lookdev_gate, materials, particles, realism, scaffold
+from btb_engine import (
+    asset_cache,
+    audio_bus,
+    catalog,
+    choreo,
+    cycles_core,
+    grasp,
+    lookdev_gate,
+    lookdev_session,
+    materials,
+    particles,
+    qa_delivery,
+    realism,
+    scaffold,
+)
 
 ENGINE_DIR = os.path.dirname(os.path.abspath(choreo.__file__))
 BLENDER_MODULES = (
@@ -23,8 +40,29 @@ BLENDER_MODULES = (
     "materials.py",
     "particles.py",
     "realism.py",
+    "lookdev_session.py",
+    "asset_cache.py",
 )
-FORBIDDEN_BLENDER_IMPORTS = {"PIL", "scipy", "cv2", "skimage", "numba", "OpenEXR", "PyOpenColorIO", "bpy", "mathutils"}
+STANDALONE_MODULES = (
+    "lookdev_gate.py",
+    "qa_delivery.py",
+    "catalog.py",
+    "scaffold.py",
+    "audio_bus.py",
+)
+FORBIDDEN_BLENDER_IMPORTS = {
+    "PIL",
+    "scipy",
+    "cv2",
+    "skimage",
+    "numba",
+    "OpenEXR",
+    "PyOpenColorIO",
+    "yaml",
+    "bpy",
+    "mathutils",
+}
+FORBIDDEN_STANDALONE_IMPORTS = {"scipy", "cv2", "skimage"}
 
 
 def test_blender_python_import_isolation() -> None:
@@ -41,10 +79,23 @@ def test_blender_python_import_isolation() -> None:
                 root = node.module.split(".")[0]
                 assert root not in FORBIDDEN_BLENDER_IMPORTS, f"{fname} has forbidden top-level from-import {root!r}"
 
-    # Live fresh-subprocess PEP 562 lazy export + blocked-imports verification
+    # Standalone post/QA modules must NOT import scipy/skimage/cv2 anywhere!
+    for fname in STANDALONE_MODULES:
+        path = os.path.join(ENGINE_DIR, fname)
+        tree = ast.parse(open(path, "r", encoding="utf-8").read(), filename=path)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    root = alias.name.split(".")[0]
+                    assert root not in FORBIDDEN_STANDALONE_IMPORTS, f"{fname} has forbidden import {root!r}"
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                root = node.module.split(".")[0]
+                assert root not in FORBIDDEN_STANDALONE_IMPORTS, f"{fname} has forbidden from-import {root!r}"
+
+    # Live fresh-subprocess PEP 562 lazy export + 9-module blocked-imports verification
     probe = r"""
 import sys
-BLOCKED = {"PIL", "scipy", "cv2", "skimage", "numba", "OpenEXR", "PyOpenColorIO", "bpy", "mathutils"}
+BLOCKED = {"PIL", "scipy", "cv2", "skimage", "numba", "OpenEXR", "PyOpenColorIO", "yaml", "bpy", "mathutils"}
 class Blocker:
     def find_spec(self, fullname, path, target=None):
         if fullname.split(".")[0] in BLOCKED:
@@ -52,12 +103,16 @@ class Blocker:
         return None
 sys.meta_path.insert(0, Blocker())
 import btb_engine
-assert btb_engine.__version__ == "0.2.0"
-r = btb_engine.realism
-assert "otter" in r.SPECIES_SHADOW_PRESETS
+assert btb_engine.__version__ == "0.3.0"
+for mod_name in ("choreo", "grasp", "cycles_core", "materials", "particles", "realism", "lookdev_session", "asset_cache"):
+    m = getattr(btb_engine, mod_name)
+    assert m is not None
 ns = {}
 exec("from btb_engine import *", ns)
-assert "realism" in ns and "choreo" in ns and "lookdev_gate" not in ns
+for req in ("choreo", "grasp", "cycles_core", "materials", "particles", "realism", "lookdev_session", "asset_cache"):
+    assert req in ns, f"Missing {req} from *"
+for excl in ("lookdev_gate", "qa_delivery", "catalog", "scaffold", "audio_bus"):
+    assert excl not in ns, f"Standalone module {excl} leaked into from btb_engine import *"
 """
     subprocess.run([sys.executable, "-c", probe], check=True)
 
@@ -429,6 +484,423 @@ def test_lookdev_gate_audit_and_compare() -> None:
         assert m_res["width"] == 3 * 20 + 2 * 360
 
 
+def test_lookdev_gate_compare_renders_diff() -> None:
+    from PIL import Image
+
+    with tempfile.TemporaryDirectory() as tmp:
+        h, w = 240, 320
+        yy, xx = np.mgrid[0:h, 0:w]
+        base = np.stack(
+            [
+                np.clip(80 + 50 * np.sin(xx * 0.08), 0, 255),
+                np.clip(110 + 40 * np.cos(yy * 0.07), 0, 255),
+                np.clip(90 + 30 * np.sin((xx + yy) * 0.05), 0, 255),
+            ],
+            axis=-1,
+        ).astype(np.uint8)
+        mod = base.copy()
+        mod[40:100, 180:250] = (245, 235, 40)
+        mod[50:90, 190:240:2] = (20, 15, 10)
+
+        p_a = os.path.join(tmp, "before.png")
+        p_b = os.path.join(tmp, "after.png")
+        out_dir = os.path.join(tmp, "diff_out")
+        Image.fromarray(base).save(p_a)
+        Image.fromarray(mod).save(p_b)
+
+        same = lookdev_gate.compare_renders(p_a, p_a)
+        assert same["ssim"] > 0.9999 and same["delta_e76_mean"] == 0.0 and same["changed_pct"] == 0.0 and same["diff_bbox"] is None
+
+        diff = lookdev_gate.compare_renders(p_a, p_b, out_dir=out_dir, n_crops=4)
+        assert diff["ssim"] < 0.98 and diff["delta_e76_max"] > 20.0
+        assert diff["changed_pct"] > 4.0 and diff["diff_bbox"] == [180, 40, 250, 100]
+        assert len(diff["worst_tiles"]) >= 1 and os.path.isfile(diff["diff_board_png"])
+        # Verify non-overlapping worst tiles
+        tiles = diff["worst_tiles"]
+        for i in range(len(tiles)):
+            x1, y1, w1, h1 = tiles[i]["bbox"]
+            for j in range(i + 1, len(tiles)):
+                x2, y2, w2, h2 = tiles[j]["bbox"]
+                assert x1 + w1 <= x2 or x2 + w2 <= x1 or y1 + h1 <= y2 or y2 + h2 <= y1
+
+        # CLI `diff --json` check
+        cli_out = subprocess.check_output(
+            [sys.executable, "-m", "btb_engine.lookdev_gate", "diff", p_a, p_b, "--crops", "3", "--json"],
+            text=True,
+        )
+        parsed = json.loads(cli_out)
+        assert parsed["diff_bbox"] == [180, 40, 250, 100]
+
+
+def test_lookdev_session_params_and_daemon() -> None:
+    p = lookdev_session.FilmParams()
+    p.register("exposure", "float", 0.0, min_val=-4.0, max_val=4.0, description="AgX exposure EV")
+    p.register("spp", "int", 32, min_val=1, max_val=4096)
+    p.register("use_dof", "bool", True)
+    p.register("tag", "str", "base")
+    p.register("preset", "choice", "B_golden", choices=("A_mist", "B_golden", "C_bluehour"))
+    p.register("sun_color", "vec3", (1.0, 0.85, 0.65), min_val=0.0, max_val=2.0)
+
+    # Bounds & choice enforcement
+    for bad_k, bad_v in (("exposure", 9.0), ("preset", "Z_invalid"), ("sun_color", (1.0, 2.0))):
+        threw = False
+        try:
+            p.set(bad_k, bad_v)
+        except ValueError:
+            threw = True
+        assert threw, f"Expected ValueError for {bad_k}={bad_v!r}"
+
+    # Precedence: BTB_PARAMS_JSON < --params-json < repeatable --set (+delta/-delta)
+    with tempfile.TemporaryDirectory() as tmp:
+        jf = os.path.join(tmp, "override.json")
+        open(jf, "w", encoding="utf-8").write(json.dumps({"exposure": 1.0, "spp": 64, "tag": "from_file"}))
+        env = {"BTB_PARAMS_JSON": json.dumps({"exposure": -1.0, "spp": 16, "tag": "from_env", "preset": "A_mist"})}
+        rest = p.parse_cli(
+            [
+                "--params-json",
+                jf,
+                "--set",
+                "exposure=+0.5",
+                "--set",
+                "spp=-12",
+                "--set",
+                "use_dof=false",
+                "--set",
+                "sun_color=1.0,0.7,0.4",
+                "extra_arg",
+            ],
+            env=env,
+        )
+        assert rest == ["extra_arg"]
+        assert abs(p["exposure"] - 1.5) < 1e-9
+        assert p["spp"] == 52
+        assert p["tag"] == "from_file"
+        assert p["preset"] == "A_mist"
+        assert p["use_dof"] is False
+        assert p["sun_color"] == (1.0, 0.7, 0.4)
+
+    # 64-deep undo stack cap
+    p2 = lookdev_session.FilmParams()
+    p2.register("n", "int", 0, min_val=0, max_val=200)
+    for k in range(1, 75):
+        p2.set("n", k)
+    assert p2.undo_depth == 64
+    undone_cnt = 0
+    while p2.undo():
+        undone_cnt += 1
+    assert undone_cnt == 64 and p2["n"] == 10
+
+    # Pure-NumPy reflection & highlight aim (both incoming and outgoing view_dir conventions!)
+    r1 = lookdev_session.compute_reflection_and_aim([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, -1.0], dists=(1.0, 2.0))
+    r2 = lookdev_session.compute_reflection_and_aim([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [-1.0, 0.0, 1.0], dists=(1.0, 2.0))
+    assert np.allclose(r1["reflection_dir"], [math.sqrt(0.5), 0.0, math.sqrt(0.5)], atol=1e-5)
+    assert np.allclose(r1["reflection_dir"], r2["reflection_dir"], atol=1e-6)
+    assert np.allclose(r1["aim_highlight_positions"]["2"], [math.sqrt(2.0), 0.0, math.sqrt(2.0)], atol=1e-5)
+
+    # Top-left rect -> Blender bottom-left normalized border
+    b = lookdev_session.border_from_pixel_rect([270, 360, 540, 720], 1080, 1440)
+    assert b == (0.25, 0.75, 0.25, 0.75), b
+    b_clamp = lookdev_session.border_from_pixel_rect([-50, -20, 2000, 3000], 1080, 1440)
+    assert b_clamp == (0.0, 1.0, 0.0, 1.0), b_clamp
+
+    # Persistent JSON-lines stdio daemon
+    calls = []
+
+    def fake_render(params, *, at=None, out=None, spp=None, rect=None, border=None):
+        calls.append((at, out, spp, border, params["exposure"]))
+        return {"out": out or "frame.png"}
+
+    def fake_pick(x, y, dists):
+        return {"hit": True, "pixel": [x, y], "object": "hero_paw", "dists": list(dists)}
+
+    sess = lookdev_session.LookdevSession(p, render_fn=fake_render, pick_fn=fake_pick, default_width=1080, default_height=1440)
+    cmds = [
+        {"cmd": "params"},
+        {"cmd": "set", "values": {"exposure": "+0.25"}},
+        {"cmd": "render", "at": 585, "out": "/tmp/r.png", "spp": 24, "rect": [270, 360, 540, 720]},
+        {"cmd": "pick", "x": 540, "y": 720, "dists": [1.0, 2.5]},
+        {"cmd": "undo"},
+        {"cmd": "quit"},
+    ]
+    in_buf = io.StringIO("\n".join(json.dumps(c) for c in cmds) + "\n")
+    out_buf = io.StringIO()
+    assert sess.run_stdio(stdin=in_buf, stdout=out_buf) == 0
+    replies = [json.loads(ln) for ln in out_buf.getvalue().splitlines() if ln.strip()]
+    assert len(replies) == 6
+    assert replies[0]["ok"] and "exposure" in replies[0]["schema"]
+    assert replies[1]["ok"] and abs(replies[1]["params"]["values"]["exposure"] - 1.75) < 1e-9
+    assert replies[2]["ok"] and replies[2]["traced_pct"] == 25.0 and replies[2]["elapsed_ms"] >= 0.0
+    assert replies[2]["params_receipt"]["values"]["exposure"] == 1.75
+    assert replies[3]["ok"] and replies[3]["pick"]["object"] == "hero_paw"
+    assert replies[4]["ok"] and abs(replies[4]["params"]["values"]["exposure"] - 1.5) < 1e-9
+    assert replies[5]["quit"] is True and len(calls) == 1
+
+
+def test_materials_wetness_film_and_albedo_guard() -> None:
+    # Pure-Python mock Blender node tree to verify apply_wetness_film wiring & zero AO
+    class MockSocket:
+        _is_socket = True
+
+        def __init__(self, name, default=0.0):
+            self.name = name
+            self.default_value = default
+            self.links = []
+
+        @property
+        def is_linked(self):
+            return len(self.links) > 0
+
+    class MockLink:
+        def __init__(self, from_sock, to_sock):
+            self.from_socket = from_sock
+            self.to_socket = to_sock
+
+    class MockLinks(list):
+        def new(self, a, b):
+            lk = MockLink(a, b)
+            self.append(lk)
+            b.links.append(lk)
+            return lk
+
+        def remove(self, lk):
+            if lk in self:
+                super().remove(lk)
+            if lk in lk.to_socket.links:
+                lk.to_socket.links.remove(lk)
+
+    class MockSocketMap(dict):
+        def __getitem__(self, key):
+            if key not in self:
+                self[key] = MockSocket(str(key), 0.5)
+            return super().__getitem__(key)
+
+        def __contains__(self, key):
+            return super().__contains__(key)
+
+    class MockNode:
+        def __init__(self, bl_idname):
+            self.bl_idname = bl_idname
+            self.inputs = MockSocketMap()
+            self.outputs = MockSocketMap()
+
+    class MockNodes(list):
+        def new(self, bl_idname):
+            nd = MockNode(bl_idname)
+            self.append(nd)
+            return nd
+
+        def clear(self):
+            super().clear()
+
+    nt = SimpleNamespace(nodes=MockNodes(), links=MockLinks())
+    bsdf = nt.nodes.new("ShaderNodeBsdfPrincipled")
+    for k, dv in (
+        ("Base Color", (0.4, 0.3, 0.2, 1.0)),
+        ("Roughness", 0.78),
+        ("Coat Weight", 0.0),
+        ("Coat IOR", 1.5),
+        ("Coat Roughness", 0.1),
+        ("Coat Normal", (0.0, 0.0, 0.0)),
+    ):
+        bsdf.inputs[k] = MockSocket(k, dv)
+
+    res = materials.apply_wetness_film(nt, bsdf, wetness=0.80, darken_factor=0.60, wet_roughness=0.05, coat_ior=1.333)
+    assert bsdf.inputs["Base Color"].is_linked
+    assert bsdf.inputs["Roughness"].is_linked
+    assert bsdf.inputs["Coat Weight"].is_linked
+    assert bsdf.inputs["Coat Normal"].is_linked
+    assert abs(bsdf.inputs["Coat IOR"].default_value - 1.333) < 1e-6
+    assert res["coat_normal"] is not None
+    assert all(n.bl_idname != "ShaderNodeAmbientOcclusion" for n in nt.nodes)
+
+    # dust_mist_albedo_guard warning & clamp
+    with warnings.catch_warnings(record=True) as rec:
+        warnings.simplefilter("always")
+        clamped = materials.dust_mist_albedo_guard((0.72, 0.85, 0.99, 1.0), min_albedo=0.985)
+        assert len(rec) == 1
+        assert clamped == (0.985, 0.985, 0.99, 1.0)
+    with warnings.catch_warnings(record=True) as rec2:
+        warnings.simplefilter("always")
+        ok_col = materials.dust_mist_albedo_guard((0.99, 0.992, 0.995), min_albedo=0.985)
+        assert len(rec2) == 0 and ok_col == (0.99, 0.992, 0.995)
+
+
+def test_choreo_v03_beatgrid_springs_and_arclength() -> None:
+    bg = choreo.BeatGrid(120.0, fps=30.0)
+    assert abs(bg.beat_s(1) - 0.5) < 1e-12
+    assert bg.beat_ns(1000) == 500_000_000_000
+    assert bg.beat_frame(4) == 60
+    assert abs(bg.sub_s(3, 4) - 0.375) < 1e-12
+
+    # Critically damped spring: zero overshoot when v0=0, vector-safe
+    ts = np.linspace(0.0, 1.2, 61)
+    y = choreo.spring_critically_damped(ts, duration=0.4, x0=0.0, x1=1.0, v0=0.0)
+    assert abs(float(y[0]) - 0.0) < 1e-9
+    assert float(y.max()) <= 1.0 + 1e-9, "Critically damped spring must not overshoot when v0=0"
+    assert abs(float(y[-1]) - 1.0) < 1e-4
+
+    v_pos = choreo.spring_critically_damped(np.array([0.0, 0.5, 2.0]), 0.4, x0=np.zeros(3), x1=np.array([1.0, 2.0, -3.0]))
+    assert v_pos.shape == (3, 3) and np.allclose(v_pos[-1], [1.0, 2.0, -3.0], atol=1e-4)
+
+    nf_settle = choreo.spring_settle_frames(500.0, 0.5, tol_px=0.5, fps=30.0)
+    assert nf_settle > 0
+    rem_px = abs(1.0 - choreo.spring_critically_damped(nf_settle / 30.0, 0.5, 0.0, 1.0)) * 500.0
+    assert rem_px <= 0.501, f"Spring not settled within tolerance at frame {nf_settle}: rem={rem_px}"
+
+    assert choreo.ease_expo_out(0.0) == 0.0 and abs(choreo.ease_expo_out(1.0) - 1.0) < 1e-12
+    assert choreo.ease_snap(0.0) == 0.0 and choreo.ease_snap(1.0) == 1.0
+    ant = choreo.anticipate_and_snap(np.linspace(0.0, 1.0, 101), pullback=0.14)
+    assert abs(float(ant[0])) < 1e-9 and float(ant.min()) < -0.12 and abs(float(ant[-1]) - 1.0) < 1e-9
+
+    # Constant-speed ArcLengthPath
+    wps = [[0.0, 0.0, 0.0], [1.0, 1.5, 0.2], [3.5, 0.4, 0.6], [5.0, 2.0, 0.0]]
+    path = choreo.ArcLengthPath(wps)
+    assert path.length > 5.0
+    assert np.allclose(path.eval_u(0.0), wps[0], atol=1e-5)
+    assert np.allclose(path.eval_u(1.0), wps[-1], atol=1e-5)
+    pts_u = path.eval_u(np.linspace(0.0, 1.0, 41))
+    seg_d = np.linalg.norm(np.diff(pts_u, axis=0), axis=1)
+    assert float(seg_d.std() / seg_d.mean()) < 0.02, "ArcLengthPath must maintain constant arc speed"
+    tan = path.tangent_u(0.5)
+    assert abs(float(np.linalg.norm(tan)) - 1.0) < 1e-6
+
+
+def test_realism_subpixel_fur_denoising() -> None:
+    sc = SimpleNamespace(
+        cycles=SimpleNamespace(use_denoising=False, denoiser="", denoising_input_passes="", denoising_prefilter="", samples=32),
+        render=SimpleNamespace(resolution_percentage=100),
+    )
+    info = realism.configure_subpixel_fur_denoising(sc, samples=96, prefilter="ACCURATE", trace_detail_scale=1.25)
+    assert sc.cycles.use_denoising is True
+    assert sc.cycles.denoiser == "OPENIMAGEDENOISE"
+    assert sc.cycles.denoising_input_passes == "RGB_ALBEDO_NORMAL"
+    assert sc.cycles.denoising_prefilter == "ACCURATE"
+    assert sc.cycles.samples == 96
+    assert sc.render.resolution_percentage == 125
+    assert info["resolution_percentage"] == 125
+
+
+def test_qa_delivery_seam_flicker_audio() -> None:
+    from PIL import Image
+
+    with tempfile.TemporaryDirectory() as tmp:
+        # 1. Visual loop seam
+        h, w = 128, 128
+        yy, xx = np.mgrid[0:h, 0:w]
+        f0 = np.stack([100 + 30 * np.sin(xx * 0.1), 120 + 20 * np.cos(yy * 0.1), np.full((h, w), 95)], axis=-1).astype(np.uint8)
+        f1 = np.clip(f0.astype(np.int16) + 2, 0, 255).astype(np.uint8)
+        f_good_last = np.clip(f0.astype(np.int16) - 2, 0, 255).astype(np.uint8)
+        f_bad_last = (255 - f0).astype(np.uint8)
+
+        p0, p1, pgl, pbl = [os.path.join(tmp, fn) for fn in ("f0.png", "f1.png", "fl_ok.png", "fl_bad.png")]
+        for arr, p in ((f0, p0), (f1, p1), (f_good_last, pgl), (f_bad_last, pbl)):
+            Image.fromarray(arr).save(p)
+
+        ok_seam = qa_delivery.audit_loop_seam(p0, p1, pgl)
+        bad_seam = qa_delivery.audit_loop_seam(p0, p1, pbl)
+        assert ok_seam["passed"] is True and ok_seam["seam_ssim"] > 0.98
+        assert bad_seam["passed"] is False and bad_seam["seam_ssim"] < 0.85 and bad_seam["step_ratio"] > 5.0
+
+        # 2. Temporal flicker + cuts support
+        seq_paths = []
+        for idx in range(10):
+            img = np.clip(f0.astype(np.int16) + idx * 2, 0, 255).astype(np.uint8)
+            if idx == 5:
+                img = np.clip(img.astype(np.int16) + 60, 0, 255).astype(np.uint8)
+            sp = os.path.join(tmp, f"seq_{idx:02d}.png")
+            Image.fromarray(img).save(sp)
+            seq_paths.append(sp)
+        flk_bad = qa_delivery.audit_flicker_sequence(seq_paths, cuts=None, pop_z_thresh=4.5)
+        assert flk_bad["passed"] is False and len(flk_bad["luma_pops"]) >= 1
+        flk_cut = qa_delivery.audit_flicker_sequence(seq_paths, cuts=[4, 5], pop_z_thresh=4.5)
+        assert flk_cut["passed"] is True
+
+        # 3. BS.1770-4 Audio master + +/-20ms seam waveform PNG
+        sr = 48000
+        dur = 2.0
+        n = int(sr * dur)
+        t = np.arange(n, dtype=np.float64) / float(sr)
+        # Seamless cyclic 440Hz + 660Hz stereo tone (~ -18 LUFS, peak ~ -12 dBFS, 0 clicks, seamless loop)
+        sig_l = 0.14 * np.sin(2.0 * math.pi * 440.0 * t) + 0.08 * np.sin(2.0 * math.pi * 660.0 * t)
+        sig_r = 0.14 * np.sin(2.0 * math.pi * 440.0 * t + 0.12) + 0.08 * np.sin(2.0 * math.pi * 660.0 * t)
+        wav_ok = os.path.join(tmp, "master_ok.wav")
+        seam_png = os.path.join(tmp, "seam.png")
+        import wave as _wave
+
+        with _wave.open(wav_ok, "wb") as wf:
+            wf.setnchannels(2)
+            wf.setsampwidth(2)
+            wf.setframerate(sr)
+            wf.writeframes(np.round(np.stack([sig_l, sig_r], axis=1) * 32767.0).astype("<i2").tobytes())
+
+        aud_ok = qa_delivery.audit_audio_master(wav_ok, loop=True, seam_wave_out=seam_png)
+        assert aud_ok["passed"] is True, aud_ok
+        assert -24.0 < aud_ok["integrated_lufs"] < -12.0
+        assert aud_ok["click_count"] == 0 and aud_ok["clipped_samples"] == 0
+        assert os.path.isfile(seam_png) and Image.open(seam_png).size == (1024, 256)
+
+        # Inject a single-sample click + hot loop seam jump -> must fail cleanly
+        sig_bad = np.stack([sig_l.copy(), sig_r.copy()], axis=1)
+        sig_bad[sr // 2, :] += 0.65
+        sig_bad[-1, :] = 0.55
+        wav_bad = os.path.join(tmp, "master_bad.wav")
+        with _wave.open(wav_bad, "wb") as wf:
+            wf.setnchannels(2)
+            wf.setsampwidth(2)
+            wf.setframerate(sr)
+            wf.writeframes(np.round(np.clip(sig_bad, -0.99, 0.99) * 32767.0).astype("<i2").tobytes())
+        aud_bad = qa_delivery.audit_audio_master(wav_bad, loop=True)
+        assert aud_bad["passed"] is False and aud_bad["click_count"] >= 1 and aud_bad["loop_seam_jump"] > 0.1
+
+
+def test_asset_cache_atomic_and_lru() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        c = asset_cache.AssetCache(tmp)
+        k1 = c.make_key("paw_sdf", "v1", a=1, b=[2, 3], arr=np.array([1.0, 2.0]))
+        k2 = c.make_key("paw_sdf", "v1", b=[2, 3], arr=np.array([1.0, 2.0]), a=1)
+        k3 = c.make_key("paw_sdf", "v2", a=1, b=[2, 3], arr=np.array([1.0, 2.0]))
+        assert k1 == k2 and len(k1) == 64 and k1 != k3
+
+        arr_in = np.arange(200, dtype=np.float32).reshape(20, 10)
+        c.put_array(k1, arr_in)
+        assert np.array_equal(c.get_array(k1), arr_in)
+
+        d_in = {"V": np.ones((10, 3), dtype=np.float32), "F": np.zeros((5, 3), dtype=np.int32)}
+        c.put_array(k3, d_in)
+        d_out = c.get_array(k3)
+        assert isinstance(d_out, dict) and np.array_equal(d_out["V"], d_in["V"])
+
+        kj = c.make_key("meta", 1)
+        c.put_json(kj, {"species": "otter", "rounds": 8})
+        assert c.get_json(kj) == {"species": "otter", "rounds": 8}
+
+        kb = c.make_key("blob", 1)
+        c.put_bytes(kb, b"B" * 4096)
+        assert c.get_bytes(kb) == b"B" * 4096
+
+        # Make k1 explicitly oldest and kb newest, then prune to keep newest
+        p_k1 = c._path_for(k1, "npz")
+        os.utime(p_k1, (1000.0, 1000.0))
+        pruned = c.prune_lru(max_bytes=5000)
+        assert pruned["evicted_count"] >= 1 and pruned["remaining_bytes"] <= 5000
+        assert c.get_bytes(kb) is not None
+
+
+def test_catalog_search_and_cli() -> None:
+    hits_wet = catalog.search_catalog("wetness", limit=10)
+    assert any(h["name"] == "apply_wetness_film" for h in hits_wet), hits_wet
+    hits_beat = catalog.search_catalog("BeatGrid", limit=10)
+    assert any(h["name"] == "BeatGrid" for h in hits_beat), hits_beat
+    hits_diff = catalog.search_catalog("compare_renders", limit=10)
+    assert any(h["name"] == "compare_renders" for h in hits_diff), hits_diff
+    cli_out = subprocess.check_output(
+        [sys.executable, "-m", "btb_engine.catalog", "shadow", "--limit", "5", "--json"],
+        text=True,
+    )
+    arr = json.loads(cli_out)
+    assert isinstance(arr, list) and len(arr) >= 1 and all("signature" in r for r in arr)
+
+
 if __name__ == "__main__":
     test_blender_python_import_isolation()
     test_choreo_primitives_and_guards()
@@ -440,4 +912,12 @@ if __name__ == "__main__":
     test_realism_micro_ecology_and_lighting()
     test_realism_clumped_fur()
     test_lookdev_gate_audit_and_compare()
-    print("ALL btb-film-engine v0.2 unit tests PASSED!")
+    test_lookdev_gate_compare_renders_diff()
+    test_lookdev_session_params_and_daemon()
+    test_materials_wetness_film_and_albedo_guard()
+    test_choreo_v03_beatgrid_springs_and_arclength()
+    test_realism_subpixel_fur_denoising()
+    test_qa_delivery_seam_flicker_audio()
+    test_asset_cache_atomic_and_lru()
+    test_catalog_search_and_cli()
+    print("ALL btb-film-engine v0.3.0 unit tests PASSED!")

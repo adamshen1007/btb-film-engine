@@ -1831,3 +1831,29 @@ from btb_engine.lookdev_gate import main  # noqa: E402
 if __name__ == "__main__":
     raise SystemExit(main())
 '''
+
+
+def render_tools_qa_delivery_py() -> str:
+    return r'''#!/usr/bin/env python3
+"""Thin CLI wrapper around `btb_engine.qa_delivery` (loop seam, flicker, & BS.1770-4 audio audit).
+
+Usage:
+  python3 tools/qa_delivery.py seam <first.png> <second.png> <last.png> [--json]
+  python3 tools/qa_delivery.py flicker <f1.png> <f2.png> <f3.png> ... [--cuts 10] [--json]
+  python3 tools/qa_delivery.py audio <master.wav> [--seam-wave seam.png] [--json]
+"""
+from __future__ import annotations
+
+import os
+import sys
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+REPO_ROOT = os.path.dirname(SCRIPT_DIR)
+if REPO_ROOT not in sys.path:
+    sys.path.insert(0, REPO_ROOT)
+
+from btb_engine.qa_delivery import main  # noqa: E402
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+'''
